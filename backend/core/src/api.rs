@@ -205,7 +205,11 @@ fn router(state: Shared) -> Router {
         .route("/api/push/test", post(push_test))
         .route("/api/connection/pair", post(pair_with_computer))
         .route("/api/tailscale", get(get_tailscale))
+        .route("/api/tailscale/serve", post(set_tailscale_serve))
         .route("/api/discover", post(discover_computers))
+        .route("/api/export", get(export_data))
+        .route("/api/import", post(import_data).layer(DefaultBodyLimit::max(160 * 1024 * 1024)))
+        .route("/api/import/remote", post(import_remote_data))
         .route("/api/this-computer", get(get_this_computer).put(put_this_computer))
         .route("/api/my-computer/hello", post(my_computer_hello))
         .route("/api/my-computer/poll", get(my_computer_poll))
@@ -257,6 +261,9 @@ impl<E: std::fmt::Display> From<E> for ApiError {
 
 fn bad(msg: &str) -> ApiError {
     ApiError(StatusCode::BAD_REQUEST, msg.into())
+}
+fn forbidden(msg: &str) -> ApiError {
+    ApiError(StatusCode::FORBIDDEN, msg.into())
 }
 fn not_found(msg: &str) -> ApiError {
     ApiError(StatusCode::NOT_FOUND, msg.into())
@@ -604,12 +611,27 @@ async fn new_pair_code(State(st): State<Shared>) -> ApiResult<Json<Value>> {
         crate::security::new_pairing_code(&st.data_dir)?
     };
     // A phone pairs by opening this computer's private Tailscale address with the code after "#"
-    // (the part after "#" never leaves the phone's browser). Shown as a QR code to scan.
+    // (the part after "#" never leaves the phone's browser). Shown as a QR code only when Tailscale
+    // Serve is actually forwarding to this server's port, so scanning it works on the first try.
     let ts = crate::discover::tailscale_status().await;
     let dns = ts["self"]["dns"].as_str().unwrap_or("").trim_end_matches('.').to_string();
-    let link = if ts["running"].as_bool() == Some(true) && dns.ends_with(".ts.net") { format!("https://{dns}/#pair={code}") } else { String::new() };
+    let running = ts["running"].as_bool() == Some(true) && dns.ends_with(".ts.net");
+    let serve = if running {
+        crate::discover::tailscale_serve_status(st.port, &dns).await
+    } else {
+        json!({ "serving_obot": false, "serving_other": false, "url": "" })
+    };
+    let serve_ready = serve["serving_obot"].as_bool() == Some(true);
+    let link = if running && serve_ready { format!("https://{dns}/#pair={code}") } else { String::new() };
     let qr = if link.is_empty() { String::new() } else { qr_svg(&link) };
-    Ok(Json(json!({ "code": code, "expires_at": expires_at, "link": link, "qr": qr })))
+    Ok(Json(json!({
+        "code": code,
+        "expires_at": expires_at,
+        "link": link,
+        "qr": qr,
+        "serve_ready": serve_ready,
+        "tailscale_running": running,
+    })))
 }
 
 /// A QR code for `text` as an SVG picture (black on white, so phones can read it in dark mode too).
@@ -723,14 +745,96 @@ async fn hello() -> Json<Value> {
     }))
 }
 
-/// Home server: is Tailscale installed and signed in here, and which of your devices are online.
-async fn get_tailscale() -> Json<Value> {
-    Json(crate::discover::tailscale_status().await)
+/// Home server: is Tailscale installed and signed in here, whether Tailscale Serve forwards to oBot,
+/// and which of your devices are online.
+async fn get_tailscale(State(st): State<Shared>) -> Json<Value> {
+    let mut ts = crate::discover::tailscale_status().await;
+    let dns = ts["self"]["dns"].as_str().unwrap_or("").trim_end_matches('.').to_string();
+    let serve = if ts["running"].as_bool() == Some(true) {
+        crate::discover::tailscale_serve_status(st.port, &dns).await
+    } else {
+        json!({ "serving_obot": false, "serving_other": false, "url": "" })
+    };
+    ts["serve"] = serve;
+    ts["port"] = json!(st.port);
+    Json(ts)
+}
+
+/// Home server: turn Tailscale Serve on or off for this computer's oBot port (owner-only).
+async fn set_tailscale_serve(
+    State(st): State<Shared>,
+    axum::Extension(who): axum::Extension<AuthDevice>,
+    Json(b): Json<Value>,
+) -> ApiResult<Json<Value>> {
+    if who.0.is_some() {
+        return Err(forbidden("Only this computer's own oBot app can change Tailscale Serve."));
+    }
+    let enable = b.get("enabled").and_then(Value::as_bool).unwrap_or(false);
+    let serve = crate::discover::set_tailscale_serve(st.port, enable).await.map_err(|e| bad(&e))?;
+    Ok(Json(serve))
 }
 
 /// Home server: find your devices (on Tailscale) that run oBot.
 async fn discover_computers() -> Json<Value> {
     Json(crate::discover::discover().await)
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct ExportQuery {
+    include_secrets: Option<String>,
+}
+
+/// Export all Bots, chats, memories, routines, skills, chat pictures, settings, and (when asked)
+/// Vault/account secrets so they can be imported on another computer (e.g. moving from Windows to Mac).
+async fn export_data(State(st): State<Shared>, Query(q): Query<ExportQuery>) -> ApiResult<Json<Value>> {
+    let include = matches!(q.include_secrets.as_deref(), Some("1" | "true" | "yes"));
+    let bundle = crate::backup::export_bundle(&st, include).await?;
+    Ok(Json(serde_json::to_value(bundle).map_err(|e| bad(&e.to_string()))?))
+}
+
+#[derive(Deserialize)]
+struct BackupImportBody {
+    bundle: crate::backup::Bundle,
+    #[serde(default = "default_true")]
+    include_secrets: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Import a backup bundle onto this computer (owner-only).
+async fn import_data(
+    State(st): State<Shared>,
+    axum::Extension(who): axum::Extension<AuthDevice>,
+    Json(b): Json<BackupImportBody>,
+) -> ApiResult<Json<Value>> {
+    if who.0.is_some() {
+        return Err(forbidden("Import data from this computer's own oBot app."));
+    }
+    let res = crate::backup::import_bundle(&st, b.bundle, b.include_secrets).await.map_err(|e| bad(&e))?;
+    Ok(Json(res))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct ImportRemoteBody {
+    #[serde(default = "default_true")]
+    include_secrets: bool,
+}
+
+/// Pull Bots and data directly from the paired remote computer onto this computer (owner-only).
+async fn import_remote_data(
+    State(st): State<Shared>,
+    axum::Extension(who): axum::Extension<AuthDevice>,
+    Json(b): Json<ImportRemoteBody>,
+) -> ApiResult<Json<Value>> {
+    if who.0.is_some() {
+        return Err(forbidden("Import data from this computer's own oBot app."));
+    }
+    let res = crate::backup::import_from_remote(&st, b.include_secrets).await.map_err(|e| bad(&e))?;
+    Ok(Json(res))
 }
 
 /// Home server: pair this app with another computer (sends the code to its /api/pair).
@@ -1679,6 +1783,7 @@ async fn bot_screen(State(st): State<Shared>, UrlPath(id): UrlPath<String>) -> A
         "running": st.screens.is_running(&id).await,
         "width": crate::screen::WIDTH,
         "height": crate::screen::HEIGHT,
+        "mode": if crate::screen::is_cdp() { "cdp" } else { "vnc" },
     })))
 }
 
@@ -1691,6 +1796,7 @@ async fn bot_screen_start(State(st): State<Shared>, UrlPath(id): UrlPath<String>
         "password": info.password,
         "width": crate::screen::WIDTH,
         "height": crate::screen::HEIGHT,
+        "mode": if crate::screen::is_cdp() { "cdp" } else { "vnc" },
     })))
 }
 
@@ -1699,14 +1805,21 @@ async fn bot_screen_stop(State(st): State<Shared>, UrlPath(id): UrlPath<String>)
     Ok(Json(json!({ "running": false })))
 }
 
-/// Live view: the app's noVNC viewer connects here; we forward to the screen's VNC server.
+/// Live view: noVNC (Windows/Linux) or CDP screencast (macOS).
 async fn bot_screen_ws(State(st): State<Shared>, UrlPath(id): UrlPath<String>, ws: WebSocketUpgrade) -> ApiResult<Response> {
     st.db.get_bot(&id)?.ok_or_else(|| not_found("No such bot"))?;
     let info = st.screens.ensure(&st, &id).await.map_err(|e| bad(&e))?;
-    Ok(ws
-        .protocols(["binary"])
-        .max_message_size(64 * 1024 * 1024)
-        .on_upgrade(move |socket| crate::screen::proxy(st, id, socket, info.port)))
+    if crate::screen::is_cdp() {
+        Ok(ws
+            .protocols(["obot", "binary"])
+            .max_message_size(64 * 1024 * 1024)
+            .on_upgrade(move |socket| crate::screen::proxy_cdp(st, id, socket)))
+    } else {
+        Ok(ws
+            .protocols(["binary"])
+            .max_message_size(64 * 1024 * 1024)
+            .on_upgrade(move |socket| crate::screen::proxy(st, id, socket, info.port)))
+    }
 }
 
 #[derive(Deserialize)]
@@ -2159,6 +2272,7 @@ struct SettingsBody {
     claude_path: Option<String>,
     runner: Option<String>,
     wsl_distro: Option<String>,
+    mac_sandbox: Option<bool>,
     auto_review: Option<bool>,
     auto_update: Option<bool>,
     review_allow: Option<Vec<String>>,
@@ -2240,7 +2354,14 @@ fn clean_rules(v: Vec<String>) -> Result<Vec<String>, ApiError> {
     Ok(out)
 }
 
-async fn put_settings(State(st): State<Shared>, Json(b): Json<SettingsBody>) -> ApiResult<Json<Value>> {
+async fn put_settings(
+    State(st): State<Shared>,
+    axum::Extension(who): axum::Extension<AuthDevice>,
+    Json(b): Json<SettingsBody>,
+) -> ApiResult<Json<Value>> {
+    if b.mac_sandbox.is_some() && who.0.is_some() {
+        return Err(forbidden("Only this computer's own oBot app can change its sandbox setting."));
+    }
     let mut tz_changed = false;
     {
         let mut cfg = st.config.write().await;
@@ -2310,6 +2431,11 @@ async fn put_settings(State(st): State<Shared>, Json(b): Json<SettingsBody>) -> 
                 return Err(bad("That isn't a valid WSL distro name"));
             }
             cfg.wsl_distro = v.to_string();
+        }
+        if let Some(v) = b.mac_sandbox {
+            if cfg!(target_os = "macos") {
+                cfg.mac_sandbox = v;
+            }
         }
         if let Some(v) = b.auto_review {
             cfg.auto_review = v;

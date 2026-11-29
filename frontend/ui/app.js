@@ -532,7 +532,7 @@
   const ownerOf = (m) => S.bots.get((m.meta && m.meta.speaker) || m.bot_id);
 
   // ───────────────────────────── network ─────────────────────────────
-  async function req(base, token, path, { method = 'GET', body, form } = {}) {
+  async function req(base, token, path, { method = 'GET', body, form, signal } = {}) {
     const headers = {};
     if (token) headers.Authorization = 'Bearer ' + token;
     let payload;
@@ -543,7 +543,7 @@
     }
     let res;
     try {
-      res = await fetch(base + path, { method, headers, body: payload });
+      res = await fetch(base + path, { method, headers, body: payload, signal });
     } catch (e) {
       const err = new Error(`Can’t reach ${hostOf(base)}`);
       err.network = true;
@@ -866,7 +866,17 @@
   }
   function bootScreen() {
     const remote = S.conn && S.conn.mode === 'remote' && S.conn.url;
-    showScreen(h('div', { class: 'screen-card plain' }, spinner('lg'), h('div', { class: 'screen-sub' }, remote ? `Connecting to ${computerName()}…` : 'Starting oBot…')));
+    showScreen(
+      h(
+        'div',
+        { class: 'screen-card plain' },
+        spinner('lg'),
+        h('div', { class: 'screen-sub' }, remote ? `Connecting to ${computerName()}…` : 'Starting oBot…'),
+        remote && (TAURI || onThisComputer())
+          ? h('div', { class: 'screen-actions' }, h('button', { class: 'btn', onclick: () => useThisDevice() }, `Use ${thisDevice()} instead`))
+          : null
+      )
+    );
   }
   // The desktop app tells the computer it's a Mac or a PC, so Bots can be told where you are writing from.
   const bootstrapPath = () => '/api/bootstrap' + (TAURI ? '?platform=' + encodeURIComponent(PLATFORM === 'mac' ? 'Mac' : PLATFORM === 'win' ? 'Windows PC' : 'Linux PC') : '');
@@ -984,8 +994,8 @@
       sub = 'oBot keeps trying in the background. Check that:';
       list = h('ul', { class: 'screen-list' }, h('li', null, `${name} is turned on and awake`), h('li', null, `Tailscale is on, on ${thisDevice()} and on ${name}`), h('li', null, `oBot is running on ${name}`));
       actions.append(
-        h('button', { class: 'btn primary', onclick: () => boot() }, icon('refresh', 15), 'Retry'),
-        h('button', { class: 'btn', onclick: () => useThisDevice() }, `Use ${thisDevice()} instead`),
+        h('button', { class: 'btn primary', onclick: () => useThisDevice() }, `Use ${thisDevice()}`),
+        h('button', { class: 'btn', onclick: () => boot() }, icon('refresh', 15), 'Retry'),
         h('button', { class: 'btn', onclick: () => openSetupWizard({ step: 1 }) }, 'Help')
       );
       // keep checking with backoff (5 s → 30 s) and come back on our own
@@ -1026,14 +1036,21 @@
 
   // ───────────────────────────── boot ─────────────────────────────
   async function boot() {
+    const seq = (boot.seq = (boot.seq || 0) + 1);
+    if (boot.abort) {
+      boot.abort.abort();
+      boot.abort = null;
+    }
     closeWS();
     clearTimeout(boot.t);
-    if (!S.booted) boot.t = setTimeout(() => !S.booted && $('#screen').hidden && bootScreen(), 400);
+    if (!S.booted) boot.t = setTimeout(() => seq === boot.seq && !S.booted && $('#screen').hidden && bootScreen(), 400);
     if (!S.homeToken) return tokenScreen();
     try {
       const c = await home('/api/connection');
+      if (seq !== boot.seq) return;
       S.conn = Object.assign({ mode: 'local', url: '', token: '' }, c || {});
     } catch (e) {
+      if (seq !== boot.seq) return;
       if (e.status === 401) return tokenScreen('That token didn’t work. Paste the token printed by obot-server.');
       if (e.network) return offlineScreen(e);
       S.conn = { mode: 'local', url: '', token: '' };
@@ -1044,24 +1061,34 @@
     } catch {
       S.prefs = S.prefs || {};
     }
+    if (seq !== boot.seq) return;
     // remember, before selectBot() writes lastBotId, whether this looks like a brand-new install
     if (S.freshPrefs === undefined) S.freshPrefs = !S.prefs.onboarded && !S.prefs.lastBotId && !S.prefs.userName;
     applyTheme();
     layoutShell();
-    if (S.conn.mode === 'remote' && S.conn.url) {
+    const isRemote = S.conn.mode === 'remote' && !!S.conn.url;
+    if (isRemote) {
       S.apiBase = S.conn.url.replace(/\/+$/, '');
       S.apiToken = S.conn.token;
     } else {
       S.apiBase = location.origin;
       S.apiToken = S.homeToken;
     }
+    // Don't leave the user staring at a spinner for a minute when a remote PC is asleep or off.
+    const ctl = isRemote ? new AbortController() : null;
+    if (ctl) boot.abort = ctl;
+    const timer = ctl ? setTimeout(() => ctl.abort(), 6000) : null;
     let b;
     try {
-      b = await api(bootstrapPath());
+      b = await api(bootstrapPath(), ctl ? { signal: ctl.signal } : {});
     } catch (e) {
+      if (timer) clearTimeout(timer);
+      if (seq !== boot.seq) return;
       S.booted = false;
       return offlineScreen(e);
     }
+    if (timer) clearTimeout(timer);
+    if (seq !== boot.seq) return;
     clearTimeout(offlineScreen.t);
     offlineScreen.wait = 0;
     S.link = 'ok';
@@ -3097,19 +3124,24 @@
   function screensRow() {
     const st = S.screenStatus;
     if (!st || !st.supported) return null;
+    const isCdp = st.mode === 'cdp';
     const busy = S.screenSetup && S.screenSetup.state === 'running';
     const failed = S.screenSetup && S.screenSetup.state === 'error' ? S.screenSetup.error : '';
     let sub;
     let ctl;
     if (busy) {
-      sub = 'Installing the screen programs and a browser in Linux. This takes a few minutes.';
+      sub = isCdp ? 'Setting up Chromium for Bot screens on this Mac. This takes a minute.' : 'Installing the screen programs and a browser in Linux. This takes a few minutes.';
       ctl = h('span', { class: 'set-status' }, spinner('xs'), 'Setting up…');
     } else if (st.ready) {
-      sub = `Each Bot gets its own screen with a browser (in ${st.where || 'Linux'}). Watch it or take control from the screen button at the top of a chat.`;
+      sub = isCdp
+        ? `Each Bot gets its own browser screen (${st.where || 'Chrome on this Mac'}). Watch it or take control from the screen button at the top of a chat.`
+        : `Each Bot gets its own screen with a browser (in ${st.where || 'Linux'}). Watch it or take control from the screen button at the top of a chat.`;
       ctl = h('span', { class: 'set-status ok' }, icon('check', 14, '', 2.4), 'Ready');
     } else {
-      const missing = (st.missing || []).concat(st.browser ? [] : ['a browser']);
-      sub = `Bots need a few Linux programs to get their own screen${missing.length ? ` (missing: ${missing.join(', ')})` : ''}.`;
+      const missing = (st.missing || []).concat(st.browser || isCdp ? [] : ['a browser']);
+      sub = isCdp
+        ? `Bots need Chrome (or Chromium) and Node.js on this Mac for their own screen${missing.length ? ` (missing: ${missing.join(', ')})` : ''}.`
+        : `Bots need a few Linux programs to get their own screen${missing.length ? ` (missing: ${missing.join(', ')})` : ''}.`;
       ctl = btn('Set up', async () => {
         S.screenSetup = { state: 'running' };
         rerenderSettings();
@@ -3135,6 +3167,7 @@
     const bot = S.bots.get(botId);
     const name = bot ? bot.name : 'Bot';
     let rfb = null;
+    let cdp = null; // { ws, canvas, send, focus } for macOS CDP screencast
     let closing = false;
     let ctl = false;
     const status = h('span', { class: 'bs-status' }, 'Starting the screen…');
@@ -3155,6 +3188,33 @@
       icon('power', 17)
     );
     const closeBtn = h('button', { class: 'ghost-btn', 'aria-label': 'Close', 'data-tip': 'Close', onclick: () => close() }, icon('x', 17, '', 2.2));
+    // Slim browser bar shown for macOS CDP screens (headless Chrome has no OS window chrome).
+    const cdpTabsEl = h('div', { class: 'bs-cdp-tabs' });
+    const cdpUrlIn = h('input', { class: 'field mono bs-cdp-url', type: 'text', placeholder: 'https://…', 'aria-label': 'Page address', spellcheck: 'false' });
+    const cdpSend = (obj) => cdp && cdp.send(obj);
+    cdpUrlIn.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        let u = cdpUrlIn.value.trim();
+        if (!u) return;
+        if (!/^(https?:\/\/|about:)/i.test(u)) u = 'https://' + u;
+        cdpSend({ type: 'nav', action: 'goto', url: u });
+        if (cdp && cdp.canvas) cdp.canvas.focus();
+      }
+    });
+    const cdpBar = h(
+      'div',
+      { class: 'bs-cdp-bar', hidden: true },
+      h(
+        'div',
+        { class: 'bs-cdp-nav' },
+        h('button', { class: 'btn sm', 'aria-label': 'Back', 'data-tip': 'Back', onclick: () => cdpSend({ type: 'nav', action: 'back' }) }, '←'),
+        h('button', { class: 'btn sm', 'aria-label': 'Forward', 'data-tip': 'Forward', onclick: () => cdpSend({ type: 'nav', action: 'forward' }) }, '→'),
+        h('button', { class: 'btn sm', 'aria-label': 'Reload', 'data-tip': 'Reload', onclick: () => cdpSend({ type: 'nav', action: 'reload' }) }, icon('refresh', 14)),
+        cdpUrlIn
+      ),
+      cdpTabsEl
+    );
     const msg = h('div', { class: 'bs-msg' }, spinner('lg'));
     const stage = h('div', { class: 'bs-stage' }, msg);
     const hint = h('div', { class: 'bs-hint' });
@@ -3162,6 +3222,7 @@
       'div',
       { class: 'dialog bs-dlg', role: 'dialog', 'aria-modal': 'true', 'aria-label': `${name}’s screen` },
       h('div', { class: 'bs-head' }, h('div', { class: 'bs-title' }, h('h2', { class: 'dialog-title' }, `${name}’s screen`), status), h('div', { class: 'bs-actions' }, reBtn, ctlBtn, stopBtn, closeBtn)),
+      cdpBar,
       stage,
       hint
     );
@@ -3177,10 +3238,19 @@
     function close() {
       closeModal();
     }
+    function disconnectView() {
+      if (rfb) {
+        rfb.disconnect();
+        rfb = null;
+      }
+      if (cdp) {
+        cdp.close();
+        cdp = null;
+      }
+    }
     function cleanup() {
       closing = true;
-      if (rfb) rfb.disconnect();
-      rfb = null;
+      disconnectView();
       if (S.screenUI && S.screenUI.botId === botId) S.screenUI = null;
     }
     function setStatus(text, kind = '') {
@@ -3206,11 +3276,169 @@
         rfb.viewOnly = !on;
         if (on) rfb.focus();
       }
-      if (!rfb || !msg.hidden) return; // not connected yet: connect() shows the status
+      if (cdp && on) cdp.focus();
+      if ((!rfb && !cdp) || !msg.hidden) return; // not connected yet: connect() shows the status
       setStatus(on ? 'You’re using it' : 'Live', on ? 'ctl' : 'live');
       hint.textContent = on
-        ? 'Your mouse and keyboard now go to the Bot’s screen. Choose Hand back when you’re done.'
+        ? 'Your mouse and keyboard now go to the Bot’s screen. Choose Give back when you’re done.'
         : 'You’re watching. The Bot keeps working; choose Use screen to use it yourself.';
+    }
+    function connectCdp(u, width, height) {
+      const w = width || 1280;
+      const hgt = height || 800;
+      const canvas = h('canvas', { class: 'bs-canvas', width: String(w), height: String(hgt), tabindex: '0' });
+      const ctx = canvas.getContext('2d');
+      stage.querySelectorAll('.bs-canvas').forEach((el) => el.remove());
+      stage.append(canvas);
+      cdpBar.hidden = false;
+      const ws = new WebSocket(u.toString(), ['obot', 'obot.auth.' + (S.apiToken || '')]);
+      const send = (obj) => ws.readyState === 1 && ws.send(JSON.stringify(obj));
+      const mods = (e) => (e.altKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.metaKey ? 4 : 0) | (e.shiftKey ? 8 : 0);
+      const pos = (e) => {
+        const r = canvas.getBoundingClientRect();
+        if (!r.width || !r.height) return { x: 0, y: 0 };
+        return {
+          x: Math.max(0, Math.min(w - 1, Math.round(((e.clientX - r.left) / r.width) * w))),
+          y: Math.max(0, Math.min(hgt - 1, Math.round(((e.clientY - r.top) / r.height) * hgt))),
+        };
+      };
+      const btnName = (b) => (b === 2 ? 'right' : b === 1 ? 'middle' : 'left');
+      let lastMove = 0;
+      canvas.addEventListener('pointerdown', (e) => {
+        if (!ctl) return;
+        e.preventDefault();
+        canvas.focus();
+        const p = pos(e);
+        send({ type: 'mouse', kind: 'down', x: p.x, y: p.y, button: btnName(e.button), clickCount: e.detail || 1, modifiers: mods(e) });
+      });
+      canvas.addEventListener('pointerup', (e) => {
+        if (!ctl) return;
+        e.preventDefault();
+        const p = pos(e);
+        send({ type: 'mouse', kind: 'up', x: p.x, y: p.y, button: btnName(e.button), clickCount: e.detail || 1, modifiers: mods(e) });
+      });
+      canvas.addEventListener('pointermove', (e) => {
+        if (!ctl) return;
+        const now = performance.now();
+        if (now - lastMove < 25 && !e.buttons) return;
+        lastMove = now;
+        const p = pos(e);
+        send({ type: 'mouse', kind: 'move', x: p.x, y: p.y, buttons: e.buttons, modifiers: mods(e) });
+      });
+      canvas.addEventListener('contextmenu', (e) => ctl && e.preventDefault());
+      canvas.addEventListener('wheel', (e) => {
+        if (!ctl) return;
+        e.preventDefault();
+        const p = pos(e);
+        send({ type: 'mouse', kind: 'wheel', x: p.x, y: p.y, deltaX: e.deltaX, deltaY: e.deltaY, modifiers: mods(e) });
+      }, { passive: false });
+      canvas.addEventListener('keydown', (e) => {
+        if (!ctl) return;
+        // Let native paste event handle Cmd+V / Ctrl+V cleanly.
+        if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'v') return;
+        e.preventDefault();
+        const m = mods(e);
+        const cmds = [];
+        if ((e.metaKey || e.ctrlKey) && !e.altKey) {
+          const map = { a: 'selectAll', c: 'copy', x: 'cut', z: e.shiftKey ? 'redo' : 'undo', y: 'redo' };
+          if (map[e.key.toLowerCase()]) cmds.push(map[e.key.toLowerCase()]);
+        }
+        const text = e.key.length === 1 && !(m & 7) ? e.key : e.key === 'Enter' ? '\r' : '';
+        send({ type: 'key', kind: 'down', key: e.key, code: e.code, keyCode: e.keyCode || 0, text, modifiers: m, commands: cmds });
+      });
+      canvas.addEventListener('keyup', (e) => {
+        if (!ctl) return;
+        e.preventDefault();
+        send({ type: 'key', kind: 'up', key: e.key, code: e.code, keyCode: e.keyCode || 0, modifiers: mods(e) });
+      });
+      canvas.addEventListener('paste', (e) => {
+        if (!ctl) return;
+        const t = e.clipboardData && e.clipboardData.getData('text/plain');
+        if (t) {
+          e.preventDefault();
+          send({ type: 'text', text: t });
+        }
+      });
+      const inst = {
+        ws,
+        canvas,
+        send,
+        focus: () => canvas.focus(),
+        close: () => {
+          try {
+            ws.close();
+          } catch {}
+          canvas.remove();
+        },
+      };
+      cdp = inst;
+      let connected = false;
+      ws.addEventListener('message', (ev) => {
+        if (cdp !== inst) return;
+        let m;
+        try {
+          m = JSON.parse(ev.data);
+        } catch {
+          return;
+        }
+        if (m.type === 'frame' && m.data) {
+          const img = new Image();
+          img.onload = () => {
+            if (cdp !== inst) return;
+            ctx.drawImage(img, 0, 0, w, hgt);
+            if (!connected) {
+              connected = true;
+              msg.hidden = true;
+              ctlBtn.disabled = false;
+              setControl(ctl);
+            }
+          };
+          img.src = 'data:image/jpeg;base64,' + m.data;
+        } else if (m.type === 'meta') {
+          if (document.activeElement !== cdpUrlIn) cdpUrlIn.value = m.url || '';
+          cdpTabsEl.textContent = '';
+          const tabs = m.tabs || [];
+          for (const t of tabs) {
+            const tabBtn = h(
+              'button',
+              {
+                class: 'bs-tab' + (t.front ? ' on' : ''),
+                title: t.url || t.title || 'Tab',
+                onclick: () => send({ type: 'tab', action: 'switch', id: t.id }),
+              },
+              h('span', { class: 'bs-tab-label' }, t.title || t.url || 'New tab'),
+              tabs.length > 1
+                ? h(
+                    'span',
+                    {
+                      class: 'bs-tab-x',
+                      role: 'button',
+                      'aria-label': 'Close tab',
+                      onclick: (e) => {
+                        e.stopPropagation();
+                        send({ type: 'tab', action: 'close', id: t.id });
+                      },
+                    },
+                    '×'
+                  )
+                : null
+            );
+            cdpTabsEl.append(tabBtn);
+          }
+          cdpTabsEl.append(h('button', { class: 'bs-tab', 'aria-label': 'New tab', 'data-tip': 'New tab', onclick: () => send({ type: 'tab', action: 'new', url: 'about:blank' }) }, '+'));
+        }
+      });
+      ws.addEventListener('close', () => {
+        if (cdp !== inst || closing) return;
+        cdp = null;
+        ctlBtn.disabled = true;
+        msg.textContent = '';
+        msg.append(h('div', null, 'The screen disconnected.'));
+        msg.hidden = false;
+        reBtn.hidden = false;
+        hint.textContent = '';
+        setStatus('Disconnected', 'off');
+      });
     }
     async function connect() {
       reBtn.hidden = true;
@@ -3218,15 +3446,12 @@
       msg.append(spinner('lg'));
       msg.hidden = false;
       setStatus('Starting the screen…');
-      if (rfb) {
-        rfb.disconnect();
-        rfb = null;
-      }
+      disconnectView();
       let info;
       let RFB;
       try {
         info = await api(`/api/bots/${encodeURIComponent(botId)}/screen/start`, { method: 'POST' });
-        ({ default: RFB } = await import('/vendor/novnc/core/rfb.js'));
+        if (info.mode !== 'cdp') ({ default: RFB } = await import('/vendor/novnc/core/rfb.js'));
       } catch (e) {
         if (closing) return;
         const text = (e && e.message) || 'The screen couldn’t start.';
@@ -3246,6 +3471,11 @@
       const u = new URL(S.apiBase);
       u.protocol = u.protocol === 'https:' ? 'wss:' : 'ws:';
       u.pathname = `/api/bots/${encodeURIComponent(botId)}/screen/ws`;
+      if (info.mode === 'cdp') {
+        connectCdp(u, info.width, info.height);
+        return;
+      }
+      cdpBar.hidden = true;
       const r = new RFB(stage, u.toString(), { credentials: { password: info.password }, wsProtocols: ['binary', 'obot.auth.' + (S.apiToken || '')] });
       rfb = r;
       r.scaleViewport = true;
@@ -5648,8 +5878,17 @@
       );
     }
     await Promise.allSettled(jobs);
-    // "Let Bots work on this Mac" is this computer's own setting, so it comes from the app's own server.
-    if (sharesThisComputer()) S.thisComputer = await home('/api/this-computer').catch(() => null);
+    // This computer's own settings (project folders, Mac login item / keep-awake, Tailscale Serve).
+    if (TAURI || onThisComputer()) {
+      const localJobs = [
+        home('/api/this-computer').then((t) => (S.thisComputer = t)).catch(() => null),
+        home('/api/tailscale').then((t) => (S.macTailscale = t)).catch(() => null),
+      ];
+      if (TAURI && PLATFORM === 'mac') {
+        localJobs.push(TAURI.invoke('mac_host_status').then((h) => (S.macHost = h)).catch(() => null));
+      }
+      await Promise.allSettled(localJobs);
+    }
     if (S.settingsUI) rerenderSettings();
   }
   function rerenderSettings(force) {
@@ -5953,8 +6192,7 @@
       section(
         'Help',
         card(
-          row('How oBot works', pillBtn('Show tour', () => (S.settingsUI && S.settingsUI.close(), openOnboarding())), 'Replay the short welcome tour'),
-          TAURI || onThisComputer() ? row('Set up an always-on computer', pillBtn('Start setup', () => openSetupWizard()), 'Keep your Bots working 24/7 on a PC that stays on') : null
+          row('How oBot works', pillBtn('Show tour', () => (S.settingsUI && S.settingsUI.close(), openOnboarding())), 'Replay the short welcome tour')
         )
       )
     );
@@ -6123,21 +6361,294 @@
     }
     return section(ThisDevice(), card(...rows));
   }
+  // Project folders Bots may work in on this Mac (reuses this_computer.folders in local mode).
+  function localMacFoldersRows() {
+    const t = S.thisComputer;
+    if (!t) return [];
+    const add = (p) => p && putThisComputer({ folders: [...(t.folders || []), p] });
+    let control;
+    if (TAURI) control = btn('Add folder', async () => add(await pickFolder('Pick a project folder Bots may use')));
+    else {
+      const input = h('input', { class: 'field', type: 'text', placeholder: '/Users/you/Code/project', 'aria-label': 'Folder path', spellcheck: 'false' });
+      control = h('div', { class: 'inline-form' }, input, btn('Add', () => add(input.value.trim())));
+    }
+    const rows = [
+      row('Project folders Bots may use', control, 'Bots can work in their own folder and any project folder you add here.'),
+    ];
+    for (const f of t.folders || []) {
+      rows.push(
+        row(
+          f.split(/[\\/]/).filter(Boolean).pop() || f,
+          btn('Remove', () => putThisComputer({ folders: t.folders.filter((x) => x !== f) })),
+          h('span', { class: 'mono' }, f)
+        )
+      );
+    }
+    return rows;
+  }
+
+  // Mac always-on & phone access controls (local Mac desktop app only).
+  function macStayRunningSection() {
+    const host = S.macHost;
+    const ts = S.macTailscale;
+    const rows = [];
+    if (TAURI && PLATFORM === 'mac' && host && host.supported) {
+      rows.push(
+        row(
+          'Start oBot when I log in',
+          toggleEl(!!host.login_item, async (v) => {
+            try {
+              S.macHost = await TAURI.invoke('mac_host_set', { loginItem: v });
+              rerenderSettings(true);
+            } catch (e) {
+              fail(e);
+              rerenderSettings(true);
+            }
+          }),
+          'Starts oBot quietly in the menu bar when your Mac starts so routines and phone access stay ready.',
+          '',
+          'mac-login-item'
+        ),
+        row(
+          'Keep this Mac awake while plugged in',
+          toggleEl(!!host.keep_awake, async (v) => {
+            try {
+              S.macHost = await TAURI.invoke('mac_host_set', { keepAwake: v });
+              rerenderSettings(true);
+            } catch (e) {
+              fail(e);
+              rerenderSettings(true);
+            }
+          }),
+          'Prevents sleep only while connected to power. Your display still sleeps, and battery mode is unchanged.',
+          '',
+          'mac-keep-awake'
+        )
+      );
+    }
+    if (ts) {
+      const serve = ts.serve || {};
+      if (!ts.installed) {
+        rows.push(
+          row(
+            'Reach from your phone (Tailscale)',
+            btn('Get Tailscale', () => openExternal(TAILSCALE_URL)),
+            'Install Tailscale on this Mac and your iPhone to chat with your Bots from anywhere, privately.'
+          )
+        );
+      } else if (!ts.running) {
+        rows.push(
+          row(
+            'Reach from your phone (Tailscale)',
+            btn('Refresh', async () => {
+              S.macTailscale = await home('/api/tailscale').catch(() => null);
+              rerenderSettings(true);
+            }),
+            'Open Tailscale in your menu bar and sign in, then click Refresh.'
+          )
+        );
+      } else if (serve.serving_other) {
+        rows.push(
+          row(
+            'Reach from your phone (Tailscale)',
+            h('span', { class: 'status-pill off' }, h('i'), 'In use'),
+            'Tailscale Serve is already forwarding to another app on this Mac.'
+          )
+        );
+      } else {
+        const portNote = host && host.port && !host.fixed_port ? ` (Running on temporary port ${host.port} because port 7777 was in use.)` : '';
+        rows.push(
+          row(
+            'Reach from your phone (Tailscale)',
+            toggleEl(!!serve.serving_obot, async (v) => {
+              try {
+                const updated = await home('/api/tailscale/serve', { method: 'POST', body: { enabled: v } });
+                S.macTailscale = Object.assign({}, S.macTailscale, { serve: updated });
+                rerenderSettings(true);
+                toast(v ? 'Phone access is on — scan a QR code under Paired devices' : 'Phone access turned off');
+              } catch (e) {
+                fail(e);
+                rerenderSettings(true);
+              }
+            }),
+            serve.serving_obot && serve.url
+              ? h('span', null, 'Private address: ', h('span', { class: 'mono' }, serve.url), '. Pair your iPhone under Paired devices below.', portNote)
+              : 'Turns on private Tailscale HTTPS for this Mac so your iPhone can connect and pair with a QR code.' + portNote,
+            '',
+            'mac-tailscale-serve'
+          )
+        );
+      }
+    }
+    return rows.length ? section('Stay running & phone access', card(...rows)) : null;
+  }
+
+  async function exportBackupFile(includeSecrets = true) {
+    try {
+      const bundle = await api('/api/export?include_secrets=' + (includeSecrets ? '1' : '0'));
+      const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: 'application/json' });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      const day = new Date().toISOString().slice(0, 10);
+      a.download = `obot-backup-${day}.json`;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+      toast('Backup downloaded');
+    } catch (e) {
+      fail(e);
+    }
+  }
+
+  function openMigrationModal() {
+    const saved = savedComputer();
+    const st = { source: saved ? 'remote' : 'file', includeSecrets: true, file: null, busy: false, err: '', done: null };
+    const bodyEl = h('div');
+    const errEl = h('div', { class: 'dialog-error', role: 'alert', hidden: true });
+    const goBtn = h('button', { class: 'btn primary' }, 'Move Bots here');
+    const fileIn = h('input', { type: 'file', accept: '.json,application/json', hidden: true });
+    fileIn.addEventListener('change', () => {
+      st.file = (fileIn.files && fileIn.files[0]) || null;
+      st.err = '';
+      paint();
+    });
+    const finishText = (r) => {
+      const parts = [];
+      if (r.bots) parts.push(`${r.bots} Bot${r.bots === 1 ? '' : 's'}`);
+      if (r.memories) parts.push(`${r.memories} memor${r.memories === 1 ? 'y' : 'ies'}`);
+      if (r.routines) parts.push(`${r.routines} routine${r.routines === 1 ? '' : 's'}`);
+      if (r.files) parts.push(`${r.files} skill/media file${r.files === 1 ? '' : 's'}`);
+      if (r.logins) parts.push(`${r.logins} Vault login${r.logins === 1 ? '' : 's'}`);
+      if (r.secrets) parts.push(`${r.secrets} secret${r.secrets === 1 ? '' : 's'}`);
+      if (r.accounts) parts.push(`${r.accounts} connected account${r.accounts === 1 ? '' : 's'}`);
+      return (parts.length ? `Imported ${parts.join(', ')}.` : 'Everything was already up to date.') + ' A safety backup of your previous data was saved first.';
+    };
+    const paint = () => {
+      bodyEl.textContent = '';
+      errEl.hidden = !st.err;
+      errEl.textContent = st.err;
+      if (st.done) {
+        bodyEl.append(statusLine('ok', finishText(st.done)));
+        goBtn.hidden = true;
+        return;
+      }
+      goBtn.hidden = false;
+      goBtn.disabled = st.busy || (st.source === 'file' && !st.file);
+      goBtn.textContent = st.busy ? 'Moving Bots…' : st.source === 'remote' ? `Bring from ${saved}` : 'Import backup file';
+      if (saved) {
+        const seg = h(
+          'div',
+          { class: 'segmented', role: 'radiogroup', 'aria-label': 'Import source' },
+          [
+            ['remote', `From ${saved}`],
+            ['file', 'From backup file'],
+          ].map(([v, l]) =>
+            h(
+              'button',
+              {
+                class: st.source === v ? 'on' : '',
+                role: 'radio',
+                'aria-checked': st.source === v ? 'true' : 'false',
+                onclick: () => {
+                  st.source = v;
+                  st.err = '';
+                  paint();
+                },
+              },
+              l
+            )
+          )
+        );
+        bodyEl.append(h('div', { class: 'f-inline' }, h('label', { class: 'f-label inline' }, 'Source'), seg));
+      }
+      if (st.source === 'remote') {
+        bodyEl.append(
+          h(
+            'p',
+            { class: 'dialog-body' },
+            `Pulls your Bots, chats, memories, routines, skills, and settings directly from ${saved} over Tailscale. Your previous Mac data is backed up automatically first.`
+          )
+        );
+      } else {
+        bodyEl.append(
+          h('p', { class: 'dialog-body' }, 'Pick an oBot backup file exported from another computer.'),
+          h(
+            'div',
+            { class: 'inline-form' },
+            btn(st.file ? 'Change file' : 'Choose backup file…', () => fileIn.click()),
+            h('span', { class: 'set-row-sub' }, st.file ? st.file.name : 'No file chosen')
+          )
+        );
+      }
+      const chk = h('input', { type: 'checkbox', checked: st.includeSecrets });
+      chk.addEventListener('change', () => (st.includeSecrets = chk.checked));
+      bodyEl.append(
+        h(
+          'label',
+          { class: 'set-row', style: { cursor: 'pointer', paddingLeft: 0, paddingRight: 0 } },
+          h('div', { class: 'set-row-text' }, h('div', { class: 'set-row-title' }, 'Include Vault logins, secrets & connected accounts'), h('div', { class: 'set-row-sub' }, 'Re-encrypted right away into your Mac Keychain so Gmail, Outlook, GitHub and Vault logins keep working.')),
+          chk
+        )
+      );
+    };
+    goBtn.addEventListener('click', async () => {
+      st.busy = true;
+      st.err = '';
+      paint();
+      try {
+        let res;
+        if (st.source === 'remote') {
+          res = await home('/api/import/remote', { method: 'POST', body: { include_secrets: st.includeSecrets } });
+        } else {
+          const text = await st.file.text();
+          let bundle;
+          try {
+            bundle = JSON.parse(text);
+          } catch {
+            throw new Error('That file isn’t a valid oBot backup.');
+          }
+          res = await home('/api/import', { method: 'POST', body: { bundle, include_secrets: st.includeSecrets } });
+        }
+        st.done = res;
+        st.busy = false;
+        paint();
+        await boot();
+        toast('Bots moved to ' + thisDevice());
+      } catch (e) {
+        st.busy = false;
+        st.err = (e && e.message) || String(e);
+        paint();
+      }
+    });
+    const box = h(
+      'div',
+      { class: 'dialog', role: 'dialog', 'aria-modal': 'true', 'aria-label': `Move Bots to ${thisDevice()}` },
+      h('button', { class: 'icon-btn dialog-close', onclick: () => close(), 'aria-label': 'Close' }, icon('x', 16)),
+      h('h2', { class: 'dialog-title' }, `Move Bots to ${thisDevice()}`),
+      bodyEl,
+      fileIn,
+      errEl,
+      h('div', { class: 'dialog-actions' }, h('button', { class: 'btn', onclick: () => close() }, 'Close'), goBtn)
+    );
+    paint();
+    const close = openModal(box);
+  }
+
   function tabComputer() {
     const c = S.computer;
     const conn = S.conn;
+    const isLocal = conn.mode !== 'remote';
     if (!S.connDraft) S.connDraft = { mode: conn.mode === 'remote' ? 'remote' : 'local', url: conn.url || '', code: '', token: '', useToken: false, result: null, busy: false };
     const d = S.connDraft;
     const out = h('div');
     const s = S.settings;
 
-    // Your computer › Execution
+    // Your computer › Execution, Sandbox, Folders & Screens
     if (s) {
       const pm = s.permission_mode === 'allow_all' || s.permission_mode === 'never' ? s.permission_mode : 'ask';
-      const pc = conn.mode === 'remote' && c && c.hostname ? c.hostname : 'this computer';
+      const pc = conn.mode === 'remote' && c && c.hostname ? c.hostname : thisDevice();
       out.append(
         section(
-          'Your computer',
+          isLocal ? ThisDevice() : 'Your computer',
           card(
             row(
               `Running actions on ${pc}`,
@@ -6146,6 +6657,18 @@
               '',
               'local-execution'
             ),
+            // macOS native Claude Code Seatbelt sandbox
+            s.mac_sandbox_available
+              ? row(
+                  'Sandbox commands',
+                  toggleEl(s.mac_sandbox !== false, (v) => putSettings({ mac_sandbox: v }, 'mac-sandbox')),
+                  'Commands run in macOS’s built-in sandbox and can only change files inside each Bot’s folder and the project folders you add below.',
+                  '',
+                  'mac-sandbox'
+                )
+              : null,
+            // Project folders on this Mac when running locally
+            isLocal && s.mac_sandbox_available ? localMacFoldersRows() : null,
             // Windows computers only: run Claude Code inside WSL Linux, where its sandbox works.
             s.wsl_available
               ? row(
@@ -6170,6 +6693,11 @@
       );
     } else out.append(section('Your computer', card(row('Running actions on this computer', null, S.settingsLoadErr ? 'Couldn’t load this setting' : 'Loading…'))));
 
+    if (isLocal && (TAURI || onThisComputer())) {
+      const stay = macStayRunningSection();
+      if (stay) out.append(stay);
+    }
+
     if (sharesThisComputer()) out.append(thisComputerSection());
 
     // where bots run (a phone or other browser is paired with this computer and can't switch it)
@@ -6180,8 +6708,8 @@
       'div',
       { class: 'segmented' },
       [
-        ['local', 'This computer'],
-        ['remote', 'Remote computer'],
+        ['local', ThisDevice()],
+        ['remote', 'Another computer'],
       ].map(([v, l]) =>
         h(
           'button',
@@ -6207,8 +6735,8 @@
           )
         : row(
             h('span', { class: 'comp-name' }, icon('monitor', 16), ThisDevice()),
-            savedComputer() ? pillBtn(`Switch to ${savedComputer()}`, useSavedComputer) : pillBtn('Set up an always-on computer', () => openSetupWizard()),
-            `Your Bots live here. They pause when ${thisDevice()} sleeps.`
+            savedComputer() ? pillBtn(`Switch to ${savedComputer()}`, useSavedComputer) : null,
+            `Your Bots live and run right here on ${thisDevice()}.`
           );
     const runsOn = card(current, row('Your Bots live on', seg, conn.mode === 'remote' ? `Connected to ${hostOf(conn.url)}` : `Bots are using ${thisDevice()}.`));
     if (d.mode === 'remote') {
@@ -6265,7 +6793,12 @@
         h(
           'div',
           { class: 'set-row stack' },
-          h('div', { class: 'set-row-sub' }, 'On the other computer, run the oBot host setup. It shows a private address and a 6-digit pairing code. Enter both here.'),
+          h(
+            'div',
+            { class: 'set-row-sub' },
+            'Connect to a separate Mac or Windows PC over Tailscale. ',
+            h('button', { class: 'link-btn', onclick: () => openSetupWizard() }, 'Open setup guide')
+          ),
           h('label', { class: 'f-label' }, 'Address'),
           urlIn,
           insecure && h('div', { class: 'conn-result bad' }, icon('alert', 15), h('span', null, 'This address isn’t encrypted. Use the https://…ts.net address from Tailscale Serve, or an SSH tunnel to http://127.0.0.1.')),
@@ -6303,6 +6836,31 @@
     out.append(section('Where your Bots live', runsOn));
     }
 
+    // Bots & backups (move existing Bots from another PC or export/import a backup file)
+    if (TAURI || onThisComputer()) {
+      out.append(
+        section(
+          'Bots & backups',
+          card(
+            isLocal
+              ? row(
+                  `Move Bots to ${thisDevice()}`,
+                  pillBtn('Import Bots', () => openMigrationModal()),
+                  savedComputer()
+                    ? `Bring your Bots, chats, memories, routines, skills and Vault over from ${savedComputer()} or from a backup file.`
+                    : 'Import Bots, chats, memories, routines, skills and Vault from an oBot backup file.'
+                )
+              : null,
+            row(
+              'Export backup',
+              pillBtn('Download backup', () => exportBackupFile(true)),
+              'Save a portable backup of your Bots, chats, memories, routines, skills and Vault.'
+            )
+          )
+        )
+      );
+    }
+
     // status
     if (c) {
       const claude = c.claude || {};
@@ -6311,7 +6869,7 @@
         section(
           'Status',
           card(
-            row('Status', h('span', { class: 'status-pill ' + (S.wsOk ? 'on' : 'off') }, h('i'), S.wsOk ? 'Online' : 'Offline'), conn.mode === 'remote' ? hostOf(S.apiBase) : 'This computer'),
+            row('Status', h('span', { class: 'status-pill ' + (S.wsOk ? 'on' : 'off') }, h('i'), S.wsOk ? 'Online' : 'Offline'), conn.mode === 'remote' ? hostOf(S.apiBase) : ThisDevice()),
             row('Name', h('span', { class: 'val' }, c.hostname || '—')),
             row('System', h('span', { class: 'val' }, [c.os, c.os_version].filter(Boolean).join(' ') + (c.arch ? ` · ${c.arch}` : ''))),
             row('Up for', h('span', { class: 'val' }, fmtDuration(c.uptime_secs))),
@@ -6402,28 +6960,6 @@
         )
       );
     }
-
-    out.append(
-      section(
-        'Run oBot 24/7 on another PC',
-        card(
-          h(
-            'div',
-            { class: 'set-row stack help' },
-            h(
-              'ol',
-              { class: 'steps' },
-              h('li', null, 'On the other PC (for example your Windows PC), install Claude Code and sign in by running ', h('code', null, 'claude'), ' once.'),
-              h('li', null, 'Install Tailscale on that PC and on this computer, and sign in to the same account on both.'),
-              h('li', null, 'On the PC, run the oBot host setup (', h('code', null, 'install-host.ps1'), '). It keeps oBot private and prints a ', h('code', null, 'https://…ts.net'), ' address and a 6-digit pairing code.'),
-              h('li', null, 'Choose “Remote computer” above, enter the address and the code, then press Connect.')
-            ),
-            h('div', { class: 'set-row-sub' }, 'Only your own devices can reach the PC, and everything is encrypted. Never open port 7777 on your router or use Tailscale Funnel. Set the PC to never sleep so your bots stay online.'),
-            h('div', { class: 'row-actions' }, btn('Open the step-by-step guide', () => openSetupWizard(), 'primary'))
-          )
-        )
-      )
-    );
     return out;
   }
   function pairedDevicesSection() {
@@ -6487,6 +7023,26 @@
               h('div', { class: 'set-row-sub' }, 'Turn on Tailscale on your phone, then scan this with its camera. On an iPhone, tap Share › Add to Home Screen afterwards to open oBot like an app.'),
               h('div', { class: 'set-row-sub mono ellipsis', title: st.code.link }, st.code.link.split('#')[0])
             )
+          )
+        );
+      else if (st.code.tailscale_running && !st.code.serve_ready && S.conn.mode !== 'remote' && (TAURI || onThisComputer()))
+        rows.push(
+          row(
+            'Need a QR code for your phone?',
+            btn(
+              'Turn on phone access',
+              async () => {
+                try {
+                  const updated = await home('/api/tailscale/serve', { method: 'POST', body: { enabled: true } });
+                  S.macTailscale = Object.assign({}, S.macTailscale, { serve: updated });
+                  await makeCode();
+                } catch (e) {
+                  fail(e);
+                }
+              },
+              'primary'
+            ),
+            'Turns on Tailscale Serve on this computer so your iPhone can scan a QR code and connect privately.'
           )
         );
     }
@@ -8428,6 +8984,7 @@
     }
     function stepOther() {
       const t = st.ts;
+      if (!st.otherOs) st.otherOs = 'mac';
       const peers = ((t && t.peers) || []).slice().sort((a, b) => (b.online ? 1 : 0) - (a.online ? 1 : 0));
       const list = peers.length
         ? h(
@@ -8444,18 +9001,52 @@
             )
           )
         : h('div', { class: 'wz-card' }, h('div', { class: 'p-empty' }, t ? 'No other devices yet. They show up here once Tailscale is signed in on them.' : 'Checking your devices…'));
+      const osSeg = h(
+        'div',
+        { class: 'segmented', role: 'radiogroup', 'aria-label': 'Other computer system', style: { marginBottom: '12px' } },
+        [
+          ['mac', 'Mac'],
+          ['win', 'Windows PC'],
+        ].map(([v, l]) =>
+          h(
+            'button',
+            {
+              class: st.otherOs === v ? 'on' : '',
+              role: 'radio',
+              'aria-checked': st.otherOs === v ? 'true' : 'false',
+              onclick: () => {
+                st.otherOs = v;
+                paint();
+              },
+            },
+            l
+          )
+        )
+      );
+      const stepsEl =
+        st.otherOs === 'mac'
+          ? h(
+              'ol',
+              { class: 'ob-steps big' },
+              h('li', null, 'Install Tailscale on that Mac and sign in with the same account. ', extLink('Get Tailscale', TAILSCALE_URL)),
+              h('li', null, 'Install Claude Code in Terminal, then run ', h('code', null, 'claude'), ' and sign in.', cmdBlock(CLAUDE_INSTALL.unix)),
+              h('li', null, 'Install and open oBot on that Mac. ', extLink('Open GitHub', GITHUB_URL)),
+              h('li', null, 'In that Mac’s oBot: open Settings › Computer, turn on ', h('strong', null, 'Reach from your phone (Tailscale)'), ' (plus Start at login / Keep awake if you like), then click ', h('strong', null, 'Pair a new device'), '.')
+            )
+          : h(
+              'ol',
+              { class: 'ob-steps big' },
+              h('li', null, 'Install Tailscale and sign in with the same account. ', extLink('Get Tailscale', TAILSCALE_URL)),
+              h('li', null, 'Install Claude Code: open PowerShell, paste this, press Enter, then type ', h('code', null, 'claude'), ' and sign in.', cmdBlock(CLAUDE_INSTALL.win)),
+              h('li', null, 'Download ', h('code', null, 'obot-server.exe'), ' and ', h('code', null, 'install-host.ps1'), ' from the oBot GitHub page into one folder. ', extLink('Open GitHub', GITHUB_URL)),
+              h('li', null, 'Open PowerShell as Administrator in that folder and run:', cmdBlock(HOST_CMD)),
+              h('li', null, 'It shows an address and a 6-digit code. Keep them for the next step.')
+            );
       return [
         h('h3', { class: 'wz-title' }, 'Set up the other computer'),
-        h('p', { class: 'ob-p' }, 'Use a computer that stays on, like a Windows PC at home. Do these steps on that computer:'),
-        h(
-          'ol',
-          { class: 'ob-steps big' },
-          h('li', null, 'Install Tailscale and sign in with the same account. ', extLink('Get Tailscale', TAILSCALE_URL)),
-          h('li', null, 'Install Claude Code: open PowerShell, paste this, press Enter, then type ', h('code', null, 'claude'), ' and sign in.', cmdBlock(CLAUDE_INSTALL.win)),
-          h('li', null, 'Download ', h('code', null, 'obot-server.exe'), ' and ', h('code', null, 'install-host.ps1'), ' from the oBot GitHub page into one folder. ', extLink('Open GitHub', GITHUB_URL)),
-          h('li', null, 'Open PowerShell as Administrator in that folder and run:', cmdBlock(HOST_CMD)),
-          h('li', null, 'It shows an address and a 6-digit code. Keep them for the next step.')
-        ),
+        h('p', { class: 'ob-p' }, 'Use a separate Mac or Windows PC that stays on. Do these steps on that computer:'),
+        osSeg,
+        stepsEl,
         h('div', { class: 'wz-sub' }, h('span', null, 'Your devices on Tailscale'), h('button', { class: 'link-btn', onclick: loadTs }, st.tsBusy ? 'Checking…' : 'Refresh')),
         list,
       ];
@@ -8679,8 +9270,15 @@
           h(
             'div',
             { class: 'ob-choices', role: 'radiogroup', 'aria-label': 'Where should your Bots work?' },
-            choice('local', ThisDevice(), `Works right now. Bots pause when ${thisDevice()} sleeps or is closed.`, 'monitor'),
-            choice('remote', 'An always-on computer', remoteNow ? `Connected to ${computerName()}. Bots keep working 24/7.` : 'Like a Windows PC at home. Bots keep working 24/7, even when this one is off.', 'bolt')
+            choice(
+              'local',
+              ThisDevice(),
+              PLATFORM === 'mac'
+                ? 'Everything runs right here on your Mac — Bot screens, Vault logins, sandboxed commands and phone access included.'
+                : `Works right now right here on ${thisDevice()}.`,
+              'monitor'
+            ),
+            choice('remote', 'Another computer', remoteNow ? `Connected to ${computerName()}. Bots keep working 24/7.` : 'A separate Mac or Windows PC that stays on 24/7, even when this one is off.', 'bolt')
           )
         );
         const toLocal = async () => {

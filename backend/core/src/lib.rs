@@ -9,6 +9,7 @@
 
 pub mod accounts;
 pub mod api;
+pub mod backup;
 pub mod bots;
 pub mod calendar;
 pub mod computer;

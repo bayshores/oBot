@@ -17,8 +17,8 @@ The diagram's source is [`docs/images/architecture.excalidraw`](docs/images/arch
 
 * **Chat and remember.** Each Bot is one long Claude Code conversation with its own folder. It keeps a
   small always-loaded **profile** of facts about you and a searchable **log**, and tidies both weekly.
-* **Use their own screen.** Each Bot gets a Linux desktop with Chrome. You can watch it live or choose
-  **Use screen**.
+* **Use their own screen.** Each Bot gets its own 1280 × 800 browser screen (native headless Chrome on Mac,
+  or a Linux desktop with Chrome in WSL on Windows). You can watch it live or choose **Use screen**.
 * **Sign in for you.** Saved **Vault** logins are typed into the login page without the Bot seeing the
   password. If nothing is saved, the Bot shows a **secure form** in the chat.
 * **Show you things.** Bots put pictures right in their replies when seeing helps: a product, a place, a
@@ -76,38 +76,39 @@ step stops working; the chat says "Saved a skill: …". See and edit them in the
 
 ## Setup
 
-**1. On both computers**, install [Tailscale](https://tailscale.com/download) and sign in to the same
-account. This is how the app reaches the PC privately, from anywhere.
+### Option 1: Run directly on your Mac (recommended)
 
-**2. On the Windows PC** (the one that stays on):
+Everything runs natively inside the Mac app — Bot screens (using Google Chrome), Vault logins, macOS command sandboxing, and optional iPhone access over Tailscale.
 
-1. Install [Claude Code](https://claude.com/claude-code) (`irm https://claude.ai/install.ps1 | iex`) and
-   [Git for Windows](https://git-scm.com/download/win). Run `claude` once and log in.
-2. Get `obot-server.exe`: download it from the [latest release](https://github.com/bayshores/oBot/releases/latest)
-   (or the newest build in the **Actions** tab, artifact `obot-windows-latest`), or build it with
-   [Rust](https://rustup.rs): `cargo build --release -p obot-server`.
-3. In **PowerShell as Administrator**, in this folder:
-   ```powershell
-   Set-ExecutionPolicy -Scope Process Bypass
-   .\backend\install\windows\install-host.ps1 -ServerExe <path to obot-server.exe> -KeepAwake
-   ```
-   It starts the server at every boot, keeps the PC awake while plugged in, turns on Tailscale Serve,
-   and prints an **address** and a **6-digit pairing code**. Later versions install from the app
-   (Settings › Updates), so you only run this once.
-4. For Bot screens, install WSL with Ubuntu (`wsl --install -d Ubuntu`), then in the app choose
-   Settings › Computer › Bot screens › **Set up**.
+1. Install [Claude Code](https://claude.com/claude-code) (`curl -fsSL https://claude.ai/install.sh | bash`), run `claude` once in Terminal, and sign in. (Node.js 22+ and Google Chrome are used for Bot screens.)
+2. Install the Mac app: download `oBot-mac-apple-silicon.dmg` from the [latest release](https://github.com/bayshores/oBot/releases/latest) (signed and notarized by Apple), or build it with `cargo tauri build` in `frontend/desktop`.
+3. Open **oBot** — it starts its built-in server on `127.0.0.1:7777` and lives in your Dock and menu bar.
+4. *(Optional)* In **Settings › Computer**:
+   - Add project folders under **Project folders Bots may use** (commands stay sandboxed inside each Bot's folder and the folders you add).
+   - Turn on **Start oBot when I log in** and **Keep this Mac awake while plugged in** (only prevents sleep on AC power; display still sleeps).
+   - Install [Tailscale](https://tailscale.com/download), turn on **Reach from your phone (Tailscale)**, and scan the QR code under **Paired devices** on your iPhone (then tap Share › **Add to Home Screen**).
+   - Already have Bots on a Windows PC? Use **Move Bots to this Mac** to bring over your Bots, chats, memories, routines, skills, and Vault in one click.
 
-**3. On the Mac** (Apple silicon), install the app: `oBot-mac-apple-silicon.dmg` from the
-[latest release](https://github.com/bayshores/oBot/releases/latest) is signed and notarized by Apple. (Or
-build it: `cargo install tauri-cli --version "^2" --locked`, then `cargo tauri build` in `frontend/desktop`.) Open Settings › Computer ›
-**Remote computer** and enter the address and pairing code.
+Data on Mac lives in `~/Library/Application Support/oBot`, and Bot folders in `~/oBot`.
 
-**4. On your iPhone (or any phone)**, install Tailscale and sign in with the same account. In the Mac
-app choose Settings › Computer › **Pair a new device** and scan the QR code with the phone's camera: oBot
-opens in Safari and pairs. Then tap Share › **Add to Home Screen**, open oBot from the Home Screen, and
-turn on Settings › General › **Notifications** to hear when a Bot finishes or needs you while you're away.
+### Option 2: Always-on Windows PC (optional)
 
-Data lives in `%APPDATA%\oBot` (settings, chats), and Bot folders in `%USERPROFILE%\oBot`.
+If you want Bots running 24/7 on a separate Windows PC while you chat from your Mac or iPhone:
+
+1. **On both computers**, install [Tailscale](https://tailscale.com/download) and sign in to the same account.
+2. **On the Windows PC**:
+   1. Install [Claude Code](https://claude.com/claude-code) (`irm https://claude.ai/install.ps1 | iex`) and [Git for Windows](https://git-scm.com/download/win). Run `claude` once and log in.
+   2. Get `obot-server.exe` from the [latest release](https://github.com/bayshores/oBot/releases/latest) (or build with `cargo build --release -p obot-server`).
+   3. In **PowerShell as Administrator**:
+      ```powershell
+      Set-ExecutionPolicy -Scope Process Bypass
+      .\backend\install\windows\install-host.ps1 -ServerExe <path to obot-server.exe> -KeepAwake
+      ```
+      It starts the server at boot, keeps the PC awake while plugged in, turns on Tailscale Serve, and prints an **address** and a **6-digit pairing code**.
+   4. For Bot screens on Windows, install WSL with Ubuntu (`wsl --install -d Ubuntu`), then choose Settings › Computer › Bot screens › **Set up**.
+3. **On your Mac**, open Settings › Computer › **Another computer** and enter the address and pairing code.
+
+Data on Windows lives in `%APPDATA%\oBot` (settings, chats), and Bot folders in `%USERPROFILE%\oBot`.
 
 ## Security
 

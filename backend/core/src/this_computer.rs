@@ -241,7 +241,7 @@ const TOOL_DOTS: [&str; 7] = [".cargo", ".rustup", ".pyenv", ".rbenv", ".gitconf
 
 /// Keys and logins that stay closed even inside an opened folder (the user may have opened one that
 /// holds them).
-const PRIVATE_DOTS: [&str; 22] = [
+pub(crate) const PRIVATE_DOTS: [&str; 22] = [
     ".ssh", ".aws", ".gnupg", ".kube", ".docker", ".azure", ".netrc", ".git-credentials", ".npmrc", ".pypirc",
     ".password-store", ".config/gh", ".config/gcloud", ".config/op", ".claude", ".claude.json", ".codex", ".gemini",
     ".cargo/credentials", ".cargo/credentials.toml", ".zsh_history", ".bash_history",

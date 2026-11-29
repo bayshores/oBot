@@ -713,6 +713,44 @@ impl Db {
         Ok(self.c().execute("DELETE FROM memories WHERE id = ?1", [id])? > 0)
     }
 
+    pub fn has_message(&self, id: &str) -> bool {
+        self.c()
+            .query_row("SELECT 1 FROM messages WHERE id = ?1", [id], |_| Ok(()))
+            .optional()
+            .ok()
+            .flatten()
+            .is_some()
+    }
+
+    pub fn has_memory(&self, id: &str) -> bool {
+        self.c()
+            .query_row("SELECT 1 FROM memories WHERE id = ?1", [id], |_| Ok(()))
+            .optional()
+            .ok()
+            .flatten()
+            .is_some()
+    }
+
+    /// Every chat message across all bots, oldest first (used by export/backup).
+    pub fn all_messages(&self) -> anyhow::Result<Vec<Message>> {
+        let c = self.c();
+        let mut st = c.prepare("SELECT * FROM messages ORDER BY created_at ASC, rowid ASC")?;
+        let v = st.query_map([], row_to_msg)?.collect::<Result<Vec<_>, _>>()?;
+        Ok(v)
+    }
+
+    /// Every memory across all bots and shared user memories (used by export/backup).
+    pub fn all_memories(&self) -> anyhow::Result<Vec<Memory>> {
+        let c = self.c();
+        let mut st = c.prepare("SELECT id, bot_id, text, created_at, tier FROM memories ORDER BY created_at ASC")?;
+        let v = st
+            .query_map([], |r| {
+                Ok(Memory { id: r.get(0)?, bot_id: r.get(1)?, text: r.get(2)?, created_at: r.get(3)?, tier: r.get(4)? })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(v)
+    }
+
     // ---------- routines ----------
 
     pub fn upsert_routine(&self, r: &Routine) -> anyhow::Result<()> {

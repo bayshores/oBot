@@ -114,7 +114,12 @@ pub struct Config {
     pub github: Option<crate::github::Connection>,
     /// "Let Bots work on this Mac": lets Bots that run on another computer (`connection`) work in
     /// folders here (see this_computer.rs). Only this computer's own app can change it.
+    /// In local Mac mode, `this_computer.folders` is also the list of extra project folders Bots may use.
     pub this_computer: crate::this_computer::Share,
+    /// On macOS: run Claude Code's shell commands inside macOS's built-in Seatbelt sandbox.
+    pub mac_sandbox: bool,
+    /// On macOS desktop app: prevent system sleep while plugged into AC power (`caffeinate -s`).
+    pub keep_awake: bool,
 }
 
 impl Default for Config {
@@ -154,6 +159,8 @@ impl Default for Config {
             push: Default::default(),
             github: None,
             this_computer: Default::default(),
+            mac_sandbox: true,
+            keep_awake: false,
         }
     }
 }
@@ -241,6 +248,9 @@ impl Config {
             "runner": self.runner,
             "wsl_distro": self.wsl_distro,
             "wsl_available": cfg!(windows),
+            "mac_sandbox": self.mac_sandbox,
+            "mac_sandbox_available": cfg!(target_os = "macos"),
+            "keep_awake": self.keep_awake,
             "accounts": self.accounts.iter().map(crate::accounts::view).collect::<Vec<_>>(),
             "accounts_ready": self.oauth.ready(),
             "github": self.github.as_ref().map(crate::github::view),

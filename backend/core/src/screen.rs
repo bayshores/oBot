@@ -1,26 +1,22 @@
-//! Bot screens: every bot can have its own virtual Linux desktop (1280 x 800) with a browser.
+//! Bot screens: every bot can have its own 1280 x 800 screen with a browser.
 //!
-//! - The bot sees and controls it with the computer_* tools (screenshots + xdotool).
-//! - The user watches it live in the app and can take control; the app's noVNC viewer talks to
-//!   `/api/bots/{id}/screen/ws`, which forwards to the screen's VNC server.
+//! - The bot sees and controls it with the computer_* tools (screenshots, clicks, typing, tabs).
+//! - The user watches it live in the app and can take control via `/api/bots/{id}/screen/ws`.
 //!
 //! Where it runs:
-//! - Windows host: inside the WSL distro from Settings (`wsl.exe -d <distro> ...`).
-//! - Linux host: directly.
-//! - macOS host: not supported (no X server).
-//!
-//! Inside Linux each screen is: Xvfb :N (virtual display) + openbox (window manager) +
-//! x11vnc on 127.0.0.1:(15900+N) with a random password + Chromium with a per-bot profile in
-//! ~/.obot/screens/<bot>/profile (so logins persist). On Windows, WSL forwards 127.0.0.1 ports
-//! to Windows, so the server reaches the VNC port the same way on both systems.
+//! - macOS host: Chrome/Chromium in `--headless=new` mode with a per-bot profile in
+//!   `~/.obot/screens/<bot>/profile`, controlled and streamed live via Chrome DevTools Protocol (CDP).
+//! - Windows host: virtual Linux desktop inside the WSL distro from Settings (`wsl.exe -d <distro> ...`).
+//! - Linux host: virtual Linux desktop directly (Xvfb + openbox + x11vnc + Chromium).
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
 use base64::Engine;
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
 
@@ -132,19 +128,147 @@ async fn page_call(state: &Shared, bot_id: &str, req: Value) -> Result<Value, St
 }
 
 async fn browser_run(cfg: &Config, display: u16, bot_id: &str, req: Value) -> Result<Value, String> {
-    let env = [
-        ("OB_DISPLAY", display.to_string()),
-        ("OB_BOT", bot_id.to_string()),
-        ("OB_JS", BROWSER_JS.to_string()),
-        ("OB_REQ", req.to_string()),
-    ];
-    let out = run(cfg, NODE_SCRIPT, &env, 45).await?;
+    let out = if is_cdp() {
+        mac_node_run(bot_id, &req, 45).await?
+    } else {
+        let env = [
+            ("OB_DISPLAY", display.to_string()),
+            ("OB_BOT", bot_id.to_string()),
+            ("OB_JS", BROWSER_JS.to_string()),
+            ("OB_REQ", req.to_string()),
+        ];
+        run(cfg, NODE_SCRIPT, &env, 45).await?
+    };
     let text = String::from_utf8_lossy(&out);
     let v: Value = text.lines().rev().find_map(|l| serde_json::from_str(l).ok()).ok_or("The page helper didn't answer")?;
     match v.get("error").and_then(Value::as_str) {
         Some(e) => Err(e.to_string()),
         None => Ok(v),
     }
+}
+
+/// On macOS, Bot screens run headless Chrome directly via CDP (no Linux X11/VNC).
+pub fn is_cdp() -> bool {
+    cfg!(target_os = "macos")
+}
+
+/// Where Chrome/Chromium lives on a Mac: Google Chrome, Chromium, Brave, or Playwright's Chromium.
+pub fn find_mac_browser() -> Option<PathBuf> {
+    let direct = [
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        "/Applications/Chromium.app/Contents/MacOS/Chromium",
+        "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+    ];
+    if let Some(p) = direct.iter().map(PathBuf::from).find(|p| p.is_file()) {
+        return Some(p);
+    }
+    let home = dirs::home_dir()?;
+    let cache = home.join("Library/Caches/ms-playwright");
+    let mut found: Vec<PathBuf> = std::fs::read_dir(cache)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("chromium-"))
+        .flat_map(|e| {
+            let p = e.path();
+            [
+                p.join("chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing"),
+                p.join("chrome-mac/Chromium.app/Contents/MacOS/Chromium"),
+                p.join("chrome-mac-arm64/Chromium.app/Contents/MacOS/Chromium"),
+            ]
+        })
+        .filter(|p| p.is_file())
+        .collect();
+    found.sort();
+    found.pop()
+}
+
+/// Where Node.js lives on a Mac (needed to speak CDP to Chrome).
+pub fn find_node() -> Option<PathBuf> {
+    if let Ok(p) = which::which("node") {
+        return Some(p);
+    }
+    let home = dirs::home_dir()?;
+    let direct = [
+        home.join(".local/bin/node"),
+        PathBuf::from("/opt/homebrew/bin/node"),
+        PathBuf::from("/usr/local/bin/node"),
+    ];
+    if let Some(p) = direct.into_iter().find(|p| p.is_file()) {
+        return Some(p);
+    }
+    let nvm = home.join(".nvm/versions/node");
+    let mut vers: Vec<PathBuf> = std::fs::read_dir(nvm)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path().join("bin/node"))
+        .filter(|p| p.is_file())
+        .collect();
+    vers.sort();
+    vers.pop()
+}
+
+fn mac_profile_dir(bot_id: &str) -> Result<PathBuf, String> {
+    let home = dirs::home_dir().ok_or("Couldn't find your home folder")?;
+    Ok(home.join(".obot").join("screens").join(bot_id).join("profile"))
+}
+
+/// Keep session cookies across restarts and turn off Chrome's own password-saving bubble.
+fn mac_keep_logins(profile: &Path) {
+    let def = profile.join("Default");
+    let _ = std::fs::create_dir_all(&def);
+    let pf = def.join("Preferences");
+    let mut v: Value = std::fs::read_to_string(&pf)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_else(|| json!({}));
+    if !v.is_object() {
+        v = json!({});
+    }
+    v["session"]["restore_on_startup"] = json!(1);
+    v["credentials_enable_service"] = json!(false);
+    v["profile"]["password_manager_enabled"] = json!(false);
+    v["profile"]["exit_type"] = json!("Normal");
+    v["profile"]["exited_cleanly"] = json!(true);
+    let _ = std::fs::write(&pf, serde_json::to_vec(&v).unwrap_or_default());
+}
+
+async fn mac_close_browser(profile: &Path) {
+    let flag = format!("--user-data-dir={}", profile.display());
+    let _ = Command::new("pkill").args(["-TERM", "-f", "--", &flag]).stdout(Stdio::null()).stderr(Stdio::null()).status().await;
+    for _ in 0..30 {
+        let alive = Command::new("pgrep").args(["-f", "--", &flag]).stdout(Stdio::null()).stderr(Stdio::null()).status().await.is_ok_and(|s| s.success());
+        if !alive {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let _ = Command::new("pkill").args(["-KILL", "-f", "--", &flag]).stdout(Stdio::null()).stderr(Stdio::null()).status().await;
+    for name in ["SingletonLock", "SingletonCookie", "SingletonSocket", "DevToolsActivePort"] {
+        let _ = std::fs::remove_file(profile.join(name));
+    }
+}
+
+async fn mac_node_run(bot_id: &str, req: &Value, secs: u64) -> Result<Vec<u8>, String> {
+    let node = find_node().ok_or("Bot screens on Mac need Node.js 22 or newer (install from nodejs.org or with `brew install node`).")?;
+    let mut cmd = Command::new(node);
+    cmd.args(["-e", BROWSER_JS])
+        .env("OB_BOT", bot_id)
+        .env("OB_REQ", req.to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let out = tokio::time::timeout(Duration::from_secs(secs), cmd.output())
+        .await
+        .map_err(|_| "The screen didn't respond in time".to_string())?
+        .map_err(|e| format!("Couldn't start Node.js ({e})"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if err.is_empty() { "The screen helper failed".into() } else { crate::util::truncate_chars(&err, 300) });
+    }
+    Ok(out.stdout)
 }
 
 /// Which page is in front on the Bot's screen.
@@ -250,10 +374,10 @@ fn port_of(display: u16) -> u16 {
 
 /// Can this computer run bot screens at all? Err = a sentence for the user.
 pub fn platform_ok() -> Result<(), String> {
-    if cfg!(windows) || cfg!(target_os = "linux") {
+    if cfg!(windows) || cfg!(target_os = "linux") || cfg!(target_os = "macos") {
         Ok(())
     } else {
-        Err("Bot screens need a Windows (with WSL) or Linux computer. Connect oBot to one in Settings › Computer.".into())
+        Err("Bot screens aren't supported on this computer.".into())
     }
 }
 
@@ -305,10 +429,29 @@ async fn run(cfg: &Config, script: &str, env: &[(&str, String)], secs: u64) -> R
     Ok(out.stdout)
 }
 
-/// Is everything installed? `{supported, reason, ready, missing[], browser}`
+/// Is everything installed? `{supported, reason, ready, missing[], browser, mode}`
 pub async fn status(cfg: &Config) -> Value {
     if let Err(reason) = platform_ok() {
         return json!({"supported": false, "reason": reason, "ready": false, "missing": []});
+    }
+    if is_cdp() {
+        let browser = find_mac_browser();
+        let node = find_node();
+        let mut missing: Vec<&str> = vec![];
+        if browser.is_none() {
+            missing.push("Chrome or Chromium");
+        }
+        if node.is_none() {
+            missing.push("Node.js");
+        }
+        return json!({
+            "supported": true,
+            "ready": missing.is_empty(),
+            "missing": missing,
+            "browser": browser.map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(),
+            "where": "Chrome on this Mac",
+            "mode": "cdp",
+        });
     }
     let script = format!(
         "{FIND_BROWSER}for t in {}; do command -v $t >/dev/null || echo \"missing $t\"; done; [ -n \"$B\" ] && echo \"browser $B\" || echo 'missing browser'",
@@ -320,17 +463,42 @@ pub async fn status(cfg: &Config) -> Value {
             let missing: Vec<String> = text.lines().filter_map(|l| l.strip_prefix("missing ").map(str::to_string)).collect();
             let browser = text.lines().find_map(|l| l.strip_prefix("browser ")).unwrap_or("").to_string();
             json!({"supported": true, "ready": missing.is_empty(), "missing": missing, "browser": browser,
-                   "where": if cfg!(windows) { format!("WSL ({})", cfg.wsl_distro) } else { "Linux".into() }})
+                   "where": if cfg!(windows) { format!("WSL ({})", cfg.wsl_distro) } else { "Linux".into() },
+                   "mode": "vnc"})
         }
-        Err(e) => json!({"supported": true, "ready": false, "missing": ["linux"],
+        Err(e) => json!({"supported": true, "ready": false, "missing": ["linux"], "mode": "vnc",
                          "reason": if cfg!(windows) { format!("Couldn't start WSL ({}): {e}. Install it with `wsl --install` in an admin PowerShell, or pick the right distro in Settings.", cfg.wsl_distro) } else { e }}),
     }
 }
 
-/// Install what screens need. Windows: runs apt as root inside WSL (no password needed).
+/// Install what screens need. Windows: runs apt as root inside WSL; macOS: installs Playwright Chromium if needed.
 /// Returns a short log, or an error sentence.
 pub async fn setup(cfg: &Config) -> Result<String, String> {
     platform_ok()?;
+    if is_cdp() {
+        if find_node().is_none() {
+            return Err("Install Node.js 22+ on this Mac first (from nodejs.org or `brew install node`), then try again.".into());
+        }
+        if find_mac_browser().is_some() {
+            return Ok("Chrome is already installed and ready for Bot screens.".into());
+        }
+        let npx = find_node()
+            .and_then(|n| n.parent().map(|d| d.join("npx")))
+            .filter(|p| p.is_file())
+            .or_else(|| which::which("npx").ok())
+            .ok_or("Install Google Chrome (google.com/chrome) on this Mac, then try again.")?;
+        let out = tokio::time::timeout(
+            Duration::from_secs(1200),
+            Command::new(npx).args(["-y", "playwright@1.56.1", "install", "chromium"]).stdin(Stdio::null()).output(),
+        )
+        .await
+        .map_err(|_| "Installing Chromium took too long".to_string())?
+        .map_err(|e| format!("Couldn't install Chromium: {e}"))?;
+        if !out.status.success() {
+            return Err("Couldn't install Chromium automatically. Install Google Chrome (google.com/chrome) instead.".into());
+        }
+        return Ok("Installed Chromium for Bot screens on this Mac.".into());
+    }
     if !cfg!(windows) {
         return Err(format!(
             "Run this once in a terminal on this computer, then try again:\nsudo apt-get install -y {APT_PACKAGES} && npx -y playwright install --with-deps chromium"
@@ -383,16 +551,88 @@ impl Screens {
         platform_ok()?;
         let cfg = state.config.read().await.clone();
         let mut map = self.inner.lock().await;
-        if !self.swept.swap(true, std::sync::atomic::Ordering::SeqCst) {
-            let ids: Vec<String> = state.db.list_bots().unwrap_or_default().into_iter().map(|b| b.id).collect();
-            let _ = run(&cfg, &format!("{FIND_BROWSER}{SWEEP_SCRIPT}"), &[("OB_BOT", String::new()), ("OB_BOTS", ids.join(" "))], 60).await;
-        }
         if let Some(s) = map.get_mut(bot_id) {
             if matches!(s.child.try_wait(), Ok(None)) {
                 s.last_used = now_ms();
                 return Ok(Info { display: s.display, port: port_of(s.display), password: s.password.clone(), started: false });
             }
             map.remove(bot_id);
+        }
+        if is_cdp() {
+            let browser = find_mac_browser().ok_or("No Chrome or Chromium browser found on this Mac. Open Settings › Computer › Bot screens to set it up.")?;
+            if find_node().is_none() {
+                return Err("Bot screens on Mac need Node.js 22 or newer (install from nodejs.org or `brew install node`).".into());
+            }
+            let profile = mac_profile_dir(bot_id)?;
+            std::fs::create_dir_all(&profile).map_err(|e| format!("Couldn't create the screen profile folder: {e}"))?;
+            #[cfg(unix)]
+            if let Some(parent) = profile.parent() {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            }
+            mac_close_browser(&profile).await;
+            mac_keep_logins(&profile);
+            let mut cmd = Command::new(&browser);
+            cmd.args([
+                "--headless=new",
+                &format!("--user-data-dir={}", profile.display()),
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--hide-crash-restore-bubble",
+                "--disable-features=Translate",
+                "--password-store=basic",
+                "--use-mock-keychain",
+                "--remote-debugging-port=0",
+                &format!("--window-size={WIDTH},{HEIGHT}"),
+                "about:blank",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+            let mut child = cmd.spawn().map_err(|e| format!("Couldn't start Chrome for the screen: {e}"))?;
+            let port_file = profile.join("DevToolsActivePort");
+            let mut ready = false;
+            for _ in 0..150 {
+                if let Ok(Some(_)) = child.try_wait() {
+                    break;
+                }
+                if let Ok(text) = std::fs::read_to_string(&port_file) {
+                    if let Some(port) = text.lines().next().and_then(|l| l.trim().parse::<u16>().ok()) {
+                        let ok = tokio::task::spawn_blocking(move || {
+                            ureq::AgentBuilder::new()
+                                .timeout(Duration::from_millis(500))
+                                .build()
+                                .get(&format!("http://127.0.0.1:{port}/json/version"))
+                                .call()
+                                .is_ok()
+                        })
+                        .await
+                        .unwrap_or(false);
+                        if ok {
+                            ready = true;
+                            break;
+                        }
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            if !ready {
+                let _ = child.kill().await;
+                return Err("Chrome didn't finish starting in time. Try again, or check that Chrome works on this Mac.".into());
+            }
+            map.insert(bot_id.to_string(), Screen { display: 0, password: String::new(), child, last_used: now_ms(), viewers: 0 });
+            drop(map);
+            state.emit("screen.updated", json!({"bot_id": bot_id, "running": true}));
+            let (c, b) = (cfg.clone(), bot_id.to_string());
+            tokio::spawn(async move {
+                let _ = browser_run(&c, 0, &b, json!({"mode": "trim", "keep": START_TABS})).await;
+            });
+            return Ok(Info { display: 0, port: 0, password: String::new(), started: true });
+        }
+        if !self.swept.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            let ids: Vec<String> = state.db.list_bots().unwrap_or_default().into_iter().map(|b| b.id).collect();
+            let _ = run(&cfg, &format!("{FIND_BROWSER}{SWEEP_SCRIPT}"), &[("OB_BOT", String::new()), ("OB_BOTS", ids.join(" "))], 60).await;
         }
         let mut used: Vec<u16> = map.values().map(|s| s.display).collect();
         let password = random_password();
@@ -471,11 +711,26 @@ impl Screens {
     pub async fn stop(&self, state: &Shared, bot_id: &str) {
         let removed = self.inner.lock().await.remove(bot_id);
         if let Some(mut s) = removed {
-            let cfg = state.config.read().await.clone();
-            let script = format!("{FIND_BROWSER}PGF=\"$OBDIR/screen.pgid\"; [ -f \"$PGF\" ] && ob_killgroup \"$(cat \"$PGF\")\"; ob_browser_close; rm -f \"$PGF\"; true");
-            let _ = run(&cfg, &script, &[("OB_DISPLAY", s.display.to_string()), ("OB_BOT", bot_id.to_string())], 20).await;
-            let _ = s.child.kill().await;
+            if is_cdp() {
+                if let Ok(profile) = mac_profile_dir(bot_id) {
+                    mac_close_browser(&profile).await;
+                }
+                let _ = s.child.kill().await;
+            } else {
+                let cfg = state.config.read().await.clone();
+                let script = format!("{FIND_BROWSER}PGF=\"$OBDIR/screen.pgid\"; [ -f \"$PGF\" ] && ob_killgroup \"$(cat \"$PGF\")\"; ob_browser_close; rm -f \"$PGF\"; true");
+                let _ = run(&cfg, &script, &[("OB_DISPLAY", s.display.to_string()), ("OB_BOT", bot_id.to_string())], 20).await;
+                let _ = s.child.kill().await;
+            }
             state.emit("screen.updated", json!({"bot_id": bot_id, "running": false}));
+        }
+    }
+
+    /// Stop every running screen (called when the desktop app quits).
+    pub async fn stop_all(&self, state: &Shared) {
+        let ids: Vec<String> = self.inner.lock().await.keys().cloned().collect();
+        for id in ids {
+            self.stop(state, &id).await;
         }
     }
 
@@ -568,7 +823,7 @@ async fn shield(cfg: &Config, display: u16, bot_id: &str) -> Result<(bool, bool)
 /// may show it, so it's thrown away and taken again. It never fails open.
 async fn screenshot(cfg: &Config, display: u16, bot_id: &str) -> Result<Shot, String> {
     if cfg.protected_sites.is_empty() {
-        return Ok(Shot { image: capture(cfg, display).await?, protected: false });
+        return Ok(Shot { image: capture(cfg, display, bot_id).await?, protected: false });
     }
     let (mut fresh, mut shown) = shield(cfg, display, bot_id).await?;
     for _ in 0..3 {
@@ -576,7 +831,7 @@ async fn screenshot(cfg: &Config, display: u16, bot_id: &str) -> Result<Shot, St
             // Let the page draw itself with the cover first.
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
-        let image = capture(cfg, display).await?;
+        let image = capture(cfg, display, bot_id).await?;
         let (fresh_after, shown_after) = shield(cfg, display, bot_id).await?;
         if !fresh_after {
             return Ok(Shot { image, protected: shown || shown_after });
@@ -586,7 +841,15 @@ async fn screenshot(cfg: &Config, display: u16, bot_id: &str) -> Result<Shot, St
     Err(NOT_SHIELDED.into())
 }
 
-async fn capture(cfg: &Config, display: u16) -> Result<(String, String), String> {
+async fn capture(cfg: &Config, display: u16, bot_id: &str) -> Result<(String, String), String> {
+    if is_cdp() {
+        let v = browser_run(cfg, display, bot_id, json!({"mode": "screenshot"})).await?;
+        let data = v["data"].as_str().unwrap_or("").to_string();
+        if data.len() < 100 {
+            return Err("The screenshot came back empty".into());
+        }
+        return Ok((data, "image/jpeg".into()));
+    }
     let bytes = run(cfg, "export DISPLAY=\":$OB_DISPLAY\"; import -silent -window root -quality 75 jpg:-", &[("OB_DISPLAY", display.to_string())], 20).await?;
     if bytes.len() < 100 {
         return Err("The screenshot came back empty".into());
@@ -644,32 +907,49 @@ async fn computer_action(state: &Shared, bot_id: &str, info: &Info, name: &str, 
         }
         "computer_click" => {
             let (x, y) = xy(args, "x", "y")?;
-            let button = match args.get("button").and_then(Value::as_str).unwrap_or("left") {
-                "right" => "3",
-                "middle" => "2",
-                _ => "1",
+            let btn_name = match args.get("button").and_then(Value::as_str).unwrap_or("left") {
+                "right" => "right",
+                "middle" => "middle",
+                _ => "left",
             };
             let count = args.get("count").and_then(Value::as_i64).unwrap_or(1).clamp(1, 3);
-            act(
-                "export DISPLAY=\":$OB_DISPLAY\"; xdotool mousemove --sync \"$OB_X\" \"$OB_Y\" click --repeat \"$OB_N\" --delay 80 \"$OB_B\"",
-                vec![("OB_X", x.to_string()), ("OB_Y", y.to_string()), ("OB_N", count.to_string()), ("OB_B", button.to_string())],
-            )
-            .await?;
+            if is_cdp() {
+                browser_run(&cfg, info.display, bot_id, json!({"mode": "click", "x": x, "y": y, "button": btn_name, "count": count})).await?;
+            } else {
+                let button = match btn_name {
+                    "right" => "3",
+                    "middle" => "2",
+                    _ => "1",
+                };
+                act(
+                    "export DISPLAY=\":$OB_DISPLAY\"; xdotool mousemove --sync \"$OB_X\" \"$OB_Y\" click --repeat \"$OB_N\" --delay 80 \"$OB_B\"",
+                    vec![("OB_X", x.to_string()), ("OB_Y", y.to_string()), ("OB_N", count.to_string()), ("OB_B", button.to_string())],
+                )
+                .await?;
+            }
             format!("Clicked at ({x}, {y}).")
         }
         "computer_move" => {
             let (x, y) = xy(args, "x", "y")?;
-            act("export DISPLAY=\":$OB_DISPLAY\"; xdotool mousemove --sync \"$OB_X\" \"$OB_Y\"", vec![("OB_X", x.to_string()), ("OB_Y", y.to_string())]).await?;
+            if is_cdp() {
+                browser_run(&cfg, info.display, bot_id, json!({"mode": "move", "x": x, "y": y})).await?;
+            } else {
+                act("export DISPLAY=\":$OB_DISPLAY\"; xdotool mousemove --sync \"$OB_X\" \"$OB_Y\"", vec![("OB_X", x.to_string()), ("OB_Y", y.to_string())]).await?;
+            }
             format!("Moved the pointer to ({x}, {y}).")
         }
         "computer_drag" => {
             let (x1, y1) = xy(args, "from_x", "from_y")?;
             let (x2, y2) = xy(args, "to_x", "to_y")?;
-            act(
-                "export DISPLAY=\":$OB_DISPLAY\"; xdotool mousemove --sync \"$OB_X\" \"$OB_Y\" mousedown 1 sleep 0.1 mousemove --sync \"$OB_X2\" \"$OB_Y2\" sleep 0.1 mouseup 1",
-                vec![("OB_X", x1.to_string()), ("OB_Y", y1.to_string()), ("OB_X2", x2.to_string()), ("OB_Y2", y2.to_string())],
-            )
-            .await?;
+            if is_cdp() {
+                browser_run(&cfg, info.display, bot_id, json!({"mode": "drag", "x1": x1, "y1": y1, "x2": x2, "y2": y2})).await?;
+            } else {
+                act(
+                    "export DISPLAY=\":$OB_DISPLAY\"; xdotool mousemove --sync \"$OB_X\" \"$OB_Y\" mousedown 1 sleep 0.1 mousemove --sync \"$OB_X2\" \"$OB_Y2\" sleep 0.1 mouseup 1",
+                    vec![("OB_X", x1.to_string()), ("OB_Y", y1.to_string()), ("OB_X2", x2.to_string()), ("OB_Y2", y2.to_string())],
+                )
+                .await?;
+            }
             format!("Dragged from ({x1}, {y1}) to ({x2}, {y2}).")
         }
         "computer_scroll" => {
@@ -683,11 +963,15 @@ async fn computer_action(state: &Shared, bot_id: &str, info: &Info, name: &str, 
                 _ => return Err("direction must be up, down, left or right".into()),
             };
             let amount = args.get("amount").and_then(Value::as_i64).unwrap_or(5).clamp(1, 30);
-            act(
-                "export DISPLAY=\":$OB_DISPLAY\"; xdotool mousemove --sync \"$OB_X\" \"$OB_Y\" click --repeat \"$OB_N\" --delay 30 \"$OB_B\"",
-                vec![("OB_X", x.to_string()), ("OB_Y", y.to_string()), ("OB_N", amount.to_string()), ("OB_B", button.to_string())],
-            )
-            .await?;
+            if is_cdp() {
+                browser_run(&cfg, info.display, bot_id, json!({"mode": "scroll", "x": x, "y": y, "direction": dir, "amount": amount})).await?;
+            } else {
+                act(
+                    "export DISPLAY=\":$OB_DISPLAY\"; xdotool mousemove --sync \"$OB_X\" \"$OB_Y\" click --repeat \"$OB_N\" --delay 30 \"$OB_B\"",
+                    vec![("OB_X", x.to_string()), ("OB_Y", y.to_string()), ("OB_N", amount.to_string()), ("OB_B", button.to_string())],
+                )
+                .await?;
+            }
             format!("Scrolled {dir} {amount} steps at ({x}, {y}).")
         }
         "computer_type" => {
@@ -698,7 +982,11 @@ async fn computer_action(state: &Shared, bot_id: &str, info: &Info, name: &str, 
             if text.chars().count() > 5000 {
                 return Err("That's too much text to type at once (5000 characters max)".into());
             }
-            act("export DISPLAY=\":$OB_DISPLAY\"; xdotool type --delay 12 -- \"$OB_TEXT\"", vec![("OB_TEXT", text.to_string())]).await?;
+            if is_cdp() {
+                browser_run(&cfg, info.display, bot_id, json!({"mode": "type", "text": text})).await?;
+            } else {
+                act("export DISPLAY=\":$OB_DISPLAY\"; xdotool type --delay 12 -- \"$OB_TEXT\"", vec![("OB_TEXT", text.to_string())]).await?;
+            }
             format!("Typed {} characters.", text.chars().count())
         }
         "computer_key" => {
@@ -707,7 +995,11 @@ async fn computer_action(state: &Shared, bot_id: &str, info: &Info, name: &str, 
             if !valid_keys(&keys) {
                 return Err("keys must be xdotool key names like Return, ctrl+l, ctrl+shift+t, Page_Down (several separated by spaces)".into());
             }
-            act("export DISPLAY=\":$OB_DISPLAY\"; xdotool key --delay 60 -- $OB_KEYS", vec![("OB_KEYS", keys.clone())]).await?;
+            if is_cdp() {
+                browser_run(&cfg, info.display, bot_id, json!({"mode": "key", "keys": keys})).await?;
+            } else {
+                act("export DISPLAY=\":$OB_DISPLAY\"; xdotool key --delay 60 -- $OB_KEYS", vec![("OB_KEYS", keys.clone())]).await?;
+            }
             format!("Pressed {keys}.")
         }
         "computer_open" => {
@@ -719,8 +1011,12 @@ async fn computer_action(state: &Shared, bot_id: &str, info: &Info, name: &str, 
             // Normally the page opens in the tab in front, so tabs don't pile up.
             let same_tab = !new_tab && browser_run(&cfg, info.display, bot_id, json!({"mode": "navigate", "url": url})).await.is_ok();
             if !same_tab {
-                let script = format!("export DISPLAY=\":$OB_DISPLAY\"; {FIND_BROWSER}ob_browser \"$OB_URL\" && sleep 2");
-                run(&cfg, &script, &[d.clone(), ("OB_BOT", bot_id.to_string()), ("OB_URL", url.clone())], 30).await?;
+                if is_cdp() {
+                    browser_run(&cfg, info.display, bot_id, json!({"mode": "open_tab", "url": url})).await?;
+                } else {
+                    let script = format!("export DISPLAY=\":$OB_DISPLAY\"; {FIND_BROWSER}ob_browser \"$OB_URL\" && sleep 2");
+                    run(&cfg, &script, &[d.clone(), ("OB_BOT", bot_id.to_string()), ("OB_URL", url.clone())], 30).await?;
+                }
                 let _ = browser_run(&cfg, info.display, bot_id, json!({"mode": "trim", "keep": MAX_TABS})).await;
             }
             if same_tab {
@@ -845,6 +1141,60 @@ pub async fn proxy(state: Shared, bot_id: String, mut socket: axum::extract::ws:
     state.screens.viewer_left(&bot_id).await;
 }
 
+/// Live viewer bridge for macOS CDP screens: pipes JSON frames & tab metadata from `browser.js`
+/// (mode: "stream") to the WebSocket and forwards mouse/keyboard/navigation messages back.
+pub async fn proxy_cdp(state: Shared, bot_id: String, mut socket: axum::extract::ws::WebSocket) {
+    use axum::extract::ws::Message as WsMessage;
+    let Some(node) = find_node() else {
+        let _ = socket.send(WsMessage::Close(None)).await;
+        return;
+    };
+    let mut cmd = Command::new(node);
+    cmd.args(["-e", BROWSER_JS])
+        .env("OB_BOT", &bot_id)
+        .env("OB_REQ", r#"{"mode":"stream"}"#)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let Ok(mut child) = cmd.spawn() else {
+        let _ = socket.send(WsMessage::Close(None)).await;
+        return;
+    };
+    let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        let _ = child.kill().await;
+        let _ = socket.send(WsMessage::Close(None)).await;
+        return;
+    };
+    let mut lines = BufReader::new(stdout).lines();
+    state.screens.viewer_joined(&bot_id).await;
+    loop {
+        tokio::select! {
+            line = lines.next_line() => match line {
+                Ok(Some(l)) => {
+                    if socket.send(WsMessage::Text(l.into())).await.is_err() {
+                        break;
+                    }
+                }
+                _ => break,
+            },
+            msg = socket.recv() => match msg {
+                Some(Ok(WsMessage::Text(t))) => {
+                    if stdin.write_all(t.as_bytes()).await.is_err() || stdin.write_all(b"\n").await.is_err() {
+                        break;
+                    }
+                    let _ = stdin.flush().await;
+                    state.screens.touch(&bot_id, 0).await;
+                }
+                Some(Ok(WsMessage::Ping(_))) | Some(Ok(WsMessage::Pong(_))) => {}
+                _ => break,
+            },
+        }
+    }
+    let _ = child.kill().await;
+    state.screens.viewer_left(&bot_id).await;
+}
+
 #[cfg(test)]
 mod tests {
     use super::BROWSER_JS;
@@ -919,5 +1269,33 @@ console.log(JSON.stringify(['https://teams.microsoft.com/v2/', 'http://microsoft
   'https://notmicrosoft.com/', 'https://microsoft.com.evil.io/', 'about:blank'].map((u) => protectedHost(u, s))))"#,
         );
         assert_eq!(v, json!([true, true, true, false, false, false]));
+    }
+
+    #[test]
+    fn macos_supports_cdp_screens() {
+        assert!(super::platform_ok().is_ok());
+        assert_eq!(super::is_cdp(), cfg!(target_os = "macos"));
+    }
+
+    #[test]
+    fn cdp_key_and_scroll_helpers_translate_xdotool_inputs() {
+        let v = node(
+            r#"console.log(JSON.stringify({
+  ret: parseKeySpec('Return', 'darwin'),
+  newTab: parseKeySpec('ctrl+t', 'darwin'),
+  selectAll: parseKeySpec('ctrl+a', 'darwin'),
+  pageDown: parseKeySpec('Page_Down', 'darwin'),
+  down: scrollDelta('down', 4),
+  up: scrollDelta('up', 2),
+}))"#,
+        );
+        assert_eq!(v["ret"]["key"], "Enter");
+        assert_eq!(v["ret"]["windowsVirtualKeyCode"], 13);
+        assert_eq!(v["newTab"]["browserAction"], "new_tab");
+        assert_eq!(v["selectAll"]["commands"][0], "selectAll");
+        assert_eq!(v["selectAll"]["modifiers"], 4);
+        assert_eq!(v["pageDown"]["key"], "PageDown");
+        assert_eq!(v["down"], json!({"deltaX": 0, "deltaY": 400}));
+        assert_eq!(v["up"], json!({"deltaX": 0, "deltaY": -200}));
     }
 }

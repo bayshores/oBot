@@ -69,8 +69,18 @@ mod mac_notify {
         }
     );
 
+    /// True only when running inside a packaged macOS `.app` bundle (`oBot.app/Contents/MacOS/...`).
+    /// Apple's `UNUserNotificationCenter` throws an uncaught `NSInternalInconsistencyException` when
+    /// called from an unbundled dev binary (`cargo run -p obot`).
+    pub fn in_app_bundle() -> bool {
+        std::env::current_exe().ok().is_some_and(|p| super::is_app_bundle(&p))
+    }
+
     /// Take the clicks, and ask once to show notifications (macOS asks the user only the first time).
     pub fn init(app: &tauri::AppHandle) {
+        if !in_app_bundle() {
+            return;
+        }
         let _ = APP.set(app.clone());
         let center = UNUserNotificationCenter::currentNotificationCenter();
         let delegate: Retained<Delegate> = unsafe { msg_send![Delegate::alloc(), init] };
@@ -82,6 +92,9 @@ mod mac_notify {
     }
 
     pub fn show(title: &str, body: &str, bot_id: &str) {
+        if !in_app_bundle() {
+            return;
+        }
         let content = UNMutableNotificationContent::new();
         content.setTitle(&NSString::from_str(title));
         content.setBody(&NSString::from_str(body));
@@ -91,6 +104,17 @@ mod mac_notify {
         let request = UNNotificationRequest::requestWithIdentifier_content_trigger(&NSString::from_str(&id), &content, None);
         UNUserNotificationCenter::currentNotificationCenter().addNotificationRequest_withCompletionHandler(&request, None);
     }
+}
+
+/// True when `exe` lives at `<Name>.app/Contents/MacOS/<bin>`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn is_app_bundle(exe: &Path) -> bool {
+    let macos = exe.parent();
+    let contents = macos.and_then(Path::parent);
+    let app = contents.and_then(Path::parent);
+    macos.and_then(Path::file_name) == Some(std::ffi::OsStr::new("MacOS"))
+        && contents.and_then(Path::file_name) == Some(std::ffi::OsStr::new("Contents"))
+        && app.and_then(Path::extension) == Some(std::ffi::OsStr::new("app"))
 }
 
 /// Bring the oBot window forward (it may be hidden or minimized).
@@ -288,6 +312,162 @@ async fn app_update_install(app: tauri::AppHandle) -> Result<(), String> {
     app.restart();
 }
 
+/// Mac always-on controls: LaunchAgent ("Start oBot when I log in") and `/usr/bin/caffeinate -s`
+/// ("Keep this Mac awake while plugged in"). Owner-only (Tauri commands, unreachable over Tailscale).
+mod mac_host {
+    use std::path::{Path, PathBuf};
+    use std::process::{Child, Command, Stdio};
+    use std::sync::{Mutex, OnceLock};
+
+    pub const LABEL: &str = "app.obot.desktop";
+    pub const DEFAULT_PORT: u16 = 7777;
+
+    static CAFFEINE: Mutex<Option<Child>> = Mutex::new(None);
+    static SERVER_STATE: OnceLock<obot_core::state::Shared> = OnceLock::new();
+    static BOUND_PORT: OnceLock<u16> = OnceLock::new();
+
+    pub fn init(state: obot_core::state::Shared, port: u16) {
+        let _ = SERVER_STATE.set(state.clone());
+        let _ = BOUND_PORT.set(port);
+        let awake = tauri::async_runtime::block_on(async { state.config.read().await.keep_awake });
+        if awake {
+            let _ = apply_keep_awake(true);
+        }
+    }
+
+    pub fn state() -> Option<&'static obot_core::state::Shared> {
+        SERVER_STATE.get()
+    }
+
+    pub fn port() -> u16 {
+        BOUND_PORT.get().copied().unwrap_or(0)
+    }
+
+    pub fn plist_path() -> Option<PathBuf> {
+        Some(dirs::home_dir()?.join("Library/LaunchAgents").join(format!("{LABEL}.plist")))
+    }
+
+    /// Build the macOS LaunchAgent plist XML that starts oBot silently (`--background`) at login.
+    pub fn plist_xml(exe: &Path) -> String {
+        let esc = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+        let prog = esc(&exe.to_string_lossy());
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>{LABEL}</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>{prog}</string>
+    <string>--background</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <false/>
+</dict>
+</plist>
+"#
+        )
+    }
+
+    pub fn is_login_item() -> bool {
+        cfg!(target_os = "macos") && plist_path().is_some_and(|p| p.is_file())
+    }
+
+    pub fn set_login_item(enable: bool) -> Result<(), String> {
+        if !cfg!(target_os = "macos") {
+            return Ok(());
+        }
+        let path = plist_path().ok_or("Couldn't find your Library/LaunchAgents folder.")?;
+        if enable {
+            let exe = std::env::current_exe().map_err(|e| format!("Couldn't locate oBot: {e}"))?;
+            if let Some(dir) = path.parent() {
+                std::fs::create_dir_all(dir).map_err(|e| format!("Couldn't create LaunchAgents folder: {e}"))?;
+            }
+            std::fs::write(&path, plist_xml(&exe)).map_err(|e| format!("Couldn't save Login Item: {e}"))?;
+        } else if path.exists() {
+            std::fs::remove_file(&path).map_err(|e| format!("Couldn't remove Login Item: {e}"))?;
+        }
+        Ok(())
+    }
+
+    pub fn is_keep_awake() -> bool {
+        let Ok(mut g) = CAFFEINE.lock() else { return false };
+        if let Some(c) = g.as_mut() {
+            if matches!(c.try_wait(), Ok(None)) {
+                return true;
+            }
+            *g = None;
+        }
+        false
+    }
+
+    /// Prevent system sleep while plugged into AC power (`caffeinate -s -w <pid>`).
+    /// `-w <pid>` makes macOS end `caffeinate` automatically if oBot quits or crashes.
+    pub fn apply_keep_awake(enable: bool) -> Result<(), String> {
+        if !cfg!(target_os = "macos") {
+            return Ok(());
+        }
+        let mut g = CAFFEINE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(mut child) = g.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        if enable {
+            let pid = std::process::id().to_string();
+            let child = Command::new("/usr/bin/caffeinate")
+                .args(["-s", "-w", &pid])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|e| format!("Couldn't start caffeinate: {e}"))?;
+            *g = Some(child);
+        }
+        Ok(())
+    }
+
+    pub fn stop_keep_awake() {
+        let _ = apply_keep_awake(false);
+    }
+
+    pub async fn status_json() -> serde_json::Value {
+        let port = port();
+        serde_json::json!({
+            "supported": cfg!(target_os = "macos"),
+            "login_item": is_login_item(),
+            "keep_awake": is_keep_awake(),
+            "port": port,
+            "fixed_port": port == DEFAULT_PORT,
+        })
+    }
+}
+
+#[tauri::command]
+async fn mac_host_status() -> serde_json::Value {
+    mac_host::status_json().await
+}
+
+#[tauri::command]
+async fn mac_host_set(login_item: Option<bool>, keep_awake: Option<bool>) -> Result<serde_json::Value, String> {
+    if let Some(v) = login_item {
+        mac_host::set_login_item(v)?;
+    }
+    if let Some(v) = keep_awake {
+        mac_host::apply_keep_awake(v)?;
+        if let Some(st) = mac_host::state() {
+            st.config.write().await.keep_awake = v;
+            let _ = st.save_config().await;
+            let settings = st.config.read().await.settings_json();
+            st.emit("settings.updated", serde_json::json!({ "settings": settings }));
+        }
+    }
+    Ok(mac_host::status_json().await)
+}
+
 fn main() {
     // Claude Code starts this same program with `mcp-approve` to ask the user for permission.
     if std::env::args().nth(1).as_deref() == Some("mcp-approve") {
@@ -302,52 +482,99 @@ fn main() {
         std::process::exit(obot_core::hooks::run(&args));
     }
 
+    let start_hidden = std::env::args().any(|a| a == "--background");
     obot_core::util::fix_path_env();
 
-    let server = tauri::async_runtime::block_on(obot_core::start(obot_core::ServeOptions {
-        host: "127.0.0.1".into(),
-        port: 0,
-        data_dir: None,
-    }))
+    // Prefer fixed port 7777 so Tailscale Serve can reliably forward your iPhone to this Mac.
+    // Fall back to an OS-assigned port if 7777 is already taken (e.g. a second dev instance).
+    let preferred_port = std::env::var("OBOT_PORT").ok().and_then(|s| s.parse::<u16>().ok()).unwrap_or(mac_host::DEFAULT_PORT);
+    let server = tauri::async_runtime::block_on(async {
+        match obot_core::start(obot_core::ServeOptions {
+            host: "127.0.0.1".into(),
+            port: preferred_port,
+            data_dir: None,
+        })
+        .await
+        {
+            Ok(s) => Ok(s),
+            Err(_) if preferred_port != 0 => {
+                obot_core::start(obot_core::ServeOptions {
+                    host: "127.0.0.1".into(),
+                    port: 0,
+                    data_dir: None,
+                })
+                .await
+            }
+            Err(e) => Err(e),
+        }
+    })
     .expect("oBot couldn't start its local server");
 
+    mac_host::init(server.state.clone(), server.addr.port());
+    let server_state = server.state.clone();
     let url = format!("http://127.0.0.1:{}/?token={}", server.addr.port(), server.token);
 
     let builder = tauri::Builder::default();
     #[cfg(not(target_os = "macos"))]
     let builder = builder.plugin(tauri_plugin_notification::init());
     builder
-        // The folder picker for Settings › Computer › "Let Bots work on this Mac".
+        // The folder picker for Settings › Computer (allowed project folders on this Mac).
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().pubkey(obot_core::update::PUBLIC_KEY).build())
-        .invoke_handler(tauri::generate_handler![notify, set_badge, is_focused, open_url, save_file, app_update_check, app_update_install, take_share])
-        // Menu bar: oBot › Settings… (⌘,) and Connect to Remote Computer…
+        .invoke_handler(tauri::generate_handler![
+            notify,
+            set_badge,
+            is_focused,
+            open_url,
+            save_file,
+            app_update_check,
+            app_update_install,
+            take_share,
+            mac_host_status,
+            mac_host_set
+        ])
+        // Menu bar: oBot › Settings… (⌘,) and Computer Settings…
         .menu(|app| {
             let menu = tauri::menu::Menu::default(app)?;
             #[cfg(target_os = "macos")]
             if let Some(tauri::menu::MenuItemKind::Submenu(app_menu)) = menu.items()?.into_iter().next() {
                 use tauri::menu::{MenuItem, PredefinedMenuItem};
                 let settings = MenuItem::with_id(app, "settings", "Settings…", true, Some("CmdOrCtrl+,"))?;
-                let remote = MenuItem::with_id(app, "remote", "Connect to Remote Computer…", true, None::<&str>)?;
+                let computer = MenuItem::with_id(app, "computer", "Computer Settings…", true, None::<&str>)?;
                 app_menu.insert(&PredefinedMenuItem::separator(app)?, 1)?;
                 app_menu.insert(&settings, 2)?;
-                app_menu.insert(&remote, 3)?;
+                app_menu.insert(&computer, 3)?;
             }
             Ok(menu)
         })
         .on_menu_event(|app, event| {
-            let call = match event.id().as_ref() {
-                "settings" => "window.obotOpenSettings && window.obotOpenSettings()",
-                "remote" => "window.obotOpenSettings && window.obotOpenSettings('computer')",
-                _ => return,
-            };
-            if let Some(w) = app.get_webview_window("main") {
-                let _ = w.set_focus();
-                let _ = w.eval(call);
+            match event.id().as_ref() {
+                "settings" => {
+                    if let Some(w) = show_window(app) {
+                        let _ = w.eval("window.obotOpenSettings && window.obotOpenSettings()");
+                    }
+                }
+                "computer" => {
+                    if let Some(w) = show_window(app) {
+                        let _ = w.eval("window.obotOpenSettings && window.obotOpenSettings('computer')");
+                    }
+                }
+                "tray-open" => {
+                    show_window(app);
+                }
+                "tray-settings" => {
+                    if let Some(w) = show_window(app) {
+                        let _ = w.eval("window.obotOpenSettings && window.obotOpenSettings('computer')");
+                    }
+                }
+                "tray-quit" => {
+                    app.exit(0);
+                }
+                _ => {}
             }
         })
         // On a Mac, closing the window keeps oBot running, as Mac apps do, so Bots can still notify you.
-        // The Dock icon brings the window back; ⌘Q quits.
+        // The Dock or Menu Bar icon brings the window back; ⌘Q quits.
         .on_window_event(|_w, _e| {
             #[cfg(target_os = "macos")]
             if let tauri::WindowEvent::CloseRequested { api, .. } = _e {
@@ -357,11 +584,34 @@ fn main() {
         })
         .setup(move |app| {
             #[cfg(target_os = "macos")]
-            mac_notify::init(app.handle());
+            {
+                mac_notify::init(app.handle());
+                // macOS Menu Bar status icon so oBot stays accessible when running in the background.
+                use tauri::menu::{MenuBuilder, MenuItem, PredefinedMenuItem};
+                use tauri::tray::TrayIconBuilder;
+                let open_item = MenuItem::with_id(app, "tray-open", "Open oBot", true, None::<&str>)?;
+                let computer_item = MenuItem::with_id(app, "tray-settings", "Computer Settings…", true, None::<&str>)?;
+                let quit_item = MenuItem::with_id(app, "tray-quit", "Quit oBot", true, Some("CmdOrCtrl+Q"))?;
+                let tray_menu = MenuBuilder::new(app)
+                    .item(&open_item)
+                    .item(&computer_item)
+                    .item(&PredefinedMenuItem::separator(app)?)
+                    .item(&quit_item)
+                    .build()?;
+                let mut tray = TrayIconBuilder::with_id("obot-tray")
+                    .menu(&tray_menu)
+                    .tooltip("oBot")
+                    .show_menu_on_left_click(true);
+                if let Some(icon) = app.default_window_icon() {
+                    tray = tray.icon(icon.clone());
+                }
+                let _ = tray.build(app);
+            }
             let builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url.parse()?))
                 .title("oBot")
                 .inner_size(1040.0, 760.0)
                 .min_inner_size(720.0, 520.0)
+                .visible(!start_hidden)
                 // oBot is always dark (no light mode), so the window frame and loading background match.
                 .theme(Some(tauri::Theme::Dark))
                 .background_color(tauri::window::Color(11, 11, 12, 255))
@@ -385,10 +635,12 @@ fn main() {
         })
         .build(tauri::generate_context!())
         .expect("error while running oBot")
-        .run(|_app, _event| {
-            // Commands Bots run on this computer end with the app.
+        .run(move |_app, _event| {
+            // Commands, keep-awake and Bot screens end cleanly with the app.
             if let tauri::RunEvent::Exit = _event {
+                mac_host::stop_keep_awake();
                 obot_core::this_computer::kill_all();
+                tauri::async_runtime::block_on(server_state.screens.stop_all(&server_state));
             }
             // "Send to oBot" in the user's browser opened obot://share#<page> (Info.plist registers
             // the obot:// scheme): bring the window forward and let the page take it.
@@ -453,5 +705,21 @@ mod tests {
         assert!(!safe_to_open(Path::new("/x/setup.sh")));
         assert!(!safe_to_open(Path::new("/x/App.app")));
         assert!(!safe_to_open(Path::new("/x/noext")));
+    }
+
+    #[test]
+    fn launch_agent_plist_includes_background_and_escapes_xml() {
+        let xml = mac_host::plist_xml(Path::new("/Applications/oBot & Co.app/Contents/MacOS/oBot"));
+        assert!(xml.contains("<string>app.obot.desktop</string>"));
+        assert!(xml.contains("<string>/Applications/oBot &amp; Co.app/Contents/MacOS/oBot</string>"));
+        assert!(xml.contains("<string>--background</string>"));
+        assert!(xml.contains("<key>RunAtLoad</key>"));
+    }
+
+    #[test]
+    fn detects_macos_app_bundle() {
+        assert!(is_app_bundle(Path::new("/Applications/oBot.app/Contents/MacOS/obot")));
+        assert!(!is_app_bundle(Path::new("/Users/sean/Code/bottington/target/debug/obot")));
+        assert!(!is_app_bundle(Path::new("/tmp/obot")));
     }
 }

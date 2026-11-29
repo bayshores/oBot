@@ -560,13 +560,16 @@ Actions on other bots leave an `event` message in both chats with `meta {kind, b
 
 ## Bot screens
 
-Each bot can have its own Linux screen: a virtual display (Xvfb, 1280×800) with the openbox
-window manager, a Chrome/Chromium window with the bot's own profile
-(`~/.obot/screens/<bot>/profile` inside Linux), and an x11vnc server on 127.0.0.1 only.
-On Windows hosts it runs inside WSL (`wsl_distro`); on Linux hosts directly. Each screen keeps its process
-group in `~/.obot/screens/<bot>/screen.pgid`. At start, a server stops only its own Bots' leftover screens,
-and skips display numbers another program (or another oBot server on the same computer) is using. Screens start on
-first use and stop after 30 minutes with no bot run and no viewer. A starting screen waits for the browser
+Each bot can have its own 1280×800 browser screen with a per-bot profile (`~/.obot/screens/<bot>/profile`):
+* **macOS** (`mode: "cdp"`): headless Chrome/Chromium (`--headless=new --use-mock-keychain --remote-debugging-port=0`),
+  controlled and streamed live over Chrome DevTools Protocol (`browser.js`). Needs Google Chrome (or Chromium) and Node.js 22+.
+  The app's viewer renders the JPEG screencast on a `<canvas>` with a slim navigation/tab bar and forwards mouse/keyboard/paste
+  input when the user chooses **Use screen**.
+* **Windows (WSL) / Linux** (`mode: "vnc"`): a virtual display (`Xvfb`, 1280×800) with `openbox`, Chrome/Chromium, and
+  `x11vnc` on 127.0.0.1 only. Each screen keeps its process group in `~/.obot/screens/<bot>/screen.pgid`. At start, a server
+  stops only its own Bots' leftover screens, and skips display numbers another program is using. The app's viewer uses noVNC.
+
+Screens start on first use and stop after 30 minutes with no bot run and no viewer. A starting screen waits for the browser
 window (it reopens the last tabs), and the first computer tool result then tells the bot its screen was off
 and its logins are kept.
 
@@ -610,14 +613,23 @@ gray boxes are hidden on purpose and not to try to reveal them. `computer_images
 inside a normal sentence can still show, other text on the page is not hidden, and the user's own view of the
 screen shows the cover too.
 
+## Tailscale Serve & Migration
+
+* `GET /api/tailscale` → `{installed, running, needs_login, state, self, peers, port, serve: {serving_obot, serving_other, url}}`
+* `POST /api/tailscale/serve` (owner-only) `{enabled: bool}` → turns Tailscale Serve on (`tailscale serve --bg --yes <port>`) or off for oBot's port without overwriting other services; returns `{serving_obot, serving_other, url}`.
+* `GET /api/export?include_secrets=0|1` → portable JSON backup bundle (bots, messages, memories, routines, skills, chat pictures, settings, and optionally decrypted Vault/accounts for cross-OS migration).
+* `POST /api/import` (owner-only) `{bundle, include_secrets}` → snapshots existing data to `<data_dir>/backups/before-import-<ts>/`, rewrites Bot workdirs to this computer's `workspace_root`, clears old machine `session_id`s with a handoff note, merges items idempotently, and re-encrypts secrets into this computer's Vault key.
+* `POST /api/import/remote` (owner-only) `{include_secrets}` → pulls `GET /api/export` from this app's paired remote computer over Tailscale HTTPS and imports it locally.
+
 ## Desktop bridge (only inside the oBot desktop app)
 
 When `window.__TAURI_INTERNALS__` exists, the UI can call:
-* `invoke('notify', {title, body, botId})` → OS notification (send when a bot finishes or needs you and the window isn't focused). On a Mac, clicking it opens that Bot (the app calls `window.obotOpenBot(id)`), and closing the window only hides the app, so notifications keep coming; clicking the Dock icon brings it back
+* `invoke('notify', {title, body, botId})` → OS notification (send when a bot finishes or needs you and the window isn't focused). On a Mac, clicking it opens that Bot (the app calls `window.obotOpenBot(id)`), and closing the window only hides the app, so notifications keep coming; clicking the Dock or Menu Bar icon brings it back
 * `invoke('set_badge', {count})` → Dock/taskbar number = total unread across bots
 * `invoke('is_focused')` → boolean
 * `invoke('open_url', {url})` → opens an http(s) link in the default browser
 * `invoke('save_file', {url, name, open})` → saves a file a Bot sent into Downloads, then opens it (`open`) or shows it in Finder; returns `[name, opened]`
 * `invoke('take_share')` → a page sent with the "Send to oBot" bookmark that the window hasn't taken yet, or null
 * `invoke('app_update_check')` · `invoke('app_update_install')` → is there a newer version of the app · download it (signature checked), replace the app and restart
-* `invoke('plugin:dialog|open', {options: {directory: true, title}})` → the system's folder picker (Settings › Computer › "Let Bots work on this Mac"); returns the folder's path or null
+* `invoke('mac_host_status')` · `invoke('mac_host_set', {loginItem?, keepAwake?})` → macOS LaunchAgent (`~/Library/LaunchAgents/app.obot.desktop.plist` with `--background`) and AC-only sleep prevention (`/usr/bin/caffeinate -s -w <pid>`)
+* `invoke('plugin:dialog|open', {options: {directory: true, title}})` → the system's folder picker (Settings › Computer); returns the folder's path or null

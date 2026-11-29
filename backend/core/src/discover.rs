@@ -119,3 +119,107 @@ pub async fn discover() -> Value {
     }
     json!({ "tailscale": status, "found": found })
 }
+
+/// Inspect `tailscale serve status` text to see whether HTTPS is forwarding to oBot's `port`
+/// or already pointing at something else.
+pub fn parse_serve_status(text: &str, port: u16, dns: &str) -> Value {
+    let target_ip = format!("127.0.0.1:{port}");
+    let target_lh = format!("localhost:{port}");
+    let serving_obot = text.contains(&target_ip) || text.contains(&target_lh);
+    let has_https = text.contains("https://");
+    let serving_other = has_https && !serving_obot;
+    let url = if serving_obot && dns.ends_with(".ts.net") {
+        format!("https://{dns}")
+    } else {
+        String::new()
+    };
+    json!({
+        "serving_obot": serving_obot,
+        "serving_other": serving_other,
+        "url": url,
+    })
+}
+
+/// Check whether Tailscale Serve is currently forwarding this computer's HTTPS address to `port`.
+pub async fn tailscale_serve_status(port: u16, dns: &str) -> Value {
+    let Some(ts) = find_tailscale() else {
+        return json!({ "serving_obot": false, "serving_other": false, "url": "" });
+    };
+    let mut cmd = tokio::process::Command::new(&ts);
+    cmd.args(["serve", "status"]).stdin(Stdio::null()).kill_on_drop(true);
+    hide_console(&mut cmd);
+    let text = match tokio::time::timeout(Duration::from_secs(6), cmd.output()).await {
+        Ok(Ok(o)) => format!("{}\n{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)),
+        _ => String::new(),
+    };
+    parse_serve_status(&text, port, dns)
+}
+
+/// Turn Tailscale Serve on or off for oBot's local `port`. Refuses to overwrite a Serve config
+/// pointing at another program.
+pub async fn set_tailscale_serve(port: u16, enable: bool) -> Result<Value, String> {
+    let ts = find_tailscale().ok_or("Tailscale isn't installed on this computer.")?;
+    let st = tailscale_status().await;
+    if st["running"].as_bool() != Some(true) {
+        return Err("Tailscale isn't signed in. Open Tailscale in the menu bar and sign in first.".into());
+    }
+    let dns = st["self"]["dns"].as_str().unwrap_or("").trim_end_matches('.').to_string();
+    let current = tailscale_serve_status(port, &dns).await;
+    if enable {
+        if current["serving_other"].as_bool() == Some(true) {
+            return Err("Tailscale Serve is already forwarding to another app on this computer. Leaving it untouched.".into());
+        }
+        if current["serving_obot"].as_bool() == Some(true) {
+            return Ok(current);
+        }
+        let mut cmd = tokio::process::Command::new(&ts);
+        cmd.args(["serve", "--bg", "--yes", &port.to_string()]).stdin(Stdio::null()).kill_on_drop(true);
+        hide_console(&mut cmd);
+        let out = tokio::time::timeout(Duration::from_secs(15), cmd.output())
+            .await
+            .map_err(|_| "Tailscale Serve didn't respond in time.".to_string())?
+            .map_err(|e| format!("Couldn't run Tailscale: {e}"))?;
+        if !out.status.success() {
+            let err = format!("{} {}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            if err.to_ascii_lowercase().contains("serve is not enabled") || err.to_ascii_lowercase().contains("https") {
+                return Err("Enable MagicDNS and HTTPS Certificates in Tailscale Admin (login.tailscale.com/admin/dns), then try again.".into());
+            }
+            return Err(format!("Tailscale Serve couldn't start: {}", crate::util::truncate_chars(err.trim(), 240)));
+        }
+        Ok(tailscale_serve_status(port, &dns).await)
+    } else {
+        if current["serving_obot"].as_bool() != Some(true) {
+            return Ok(current);
+        }
+        let mut cmd = tokio::process::Command::new(&ts);
+        cmd.args(["serve", "--https=443", "off"]).stdin(Stdio::null()).kill_on_drop(true);
+        hide_console(&mut cmd);
+        let _ = tokio::time::timeout(Duration::from_secs(10), cmd.output()).await;
+        Ok(tailscale_serve_status(port, &dns).await)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn serve_status_distinguishes_obot_from_other_apps() {
+        let obot = "https://mac.tail1234.ts.net (tailnet only)\n|-- / proxy http://127.0.0.1:7777\n";
+        let v = parse_serve_status(obot, 7777, "mac.tail1234.ts.net");
+        assert_eq!(v["serving_obot"], true);
+        assert_eq!(v["serving_other"], false);
+        assert_eq!(v["url"], "https://mac.tail1234.ts.net");
+
+        let other = "https://mac.tail1234.ts.net (tailnet only)\n|-- / proxy http://127.0.0.1:3000\n";
+        let v = parse_serve_status(other, 7777, "mac.tail1234.ts.net");
+        assert_eq!(v["serving_obot"], false);
+        assert_eq!(v["serving_other"], true);
+        assert_eq!(v["url"], "");
+
+        let none = "No serve config\n";
+        let v = parse_serve_status(none, 7777, "mac.tail1234.ts.net");
+        assert_eq!(v["serving_obot"], false);
+        assert_eq!(v["serving_other"], false);
+    }
+}

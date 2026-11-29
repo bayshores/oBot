@@ -1,8 +1,9 @@
 // Controls the browser on a Bot's screen through its local debugging port: which page is in front,
-// filling boxes (saved logins, secure forms), opening pages and managing tabs.
+// filling boxes (saved logins, secure forms), opening pages, managing tabs, and (on macOS)
+// screenshots, pointer/keyboard input and live screencast streaming.
 //
-// screen.rs runs this inside Linux with `node -e`. The browser writes its port to
-// DevToolsActivePort in its profile (it's started with --remote-debugging-port=0, local only).
+// screen.rs runs this with `node -e`. The browser writes its port to DevToolsActivePort in its
+// profile (it's started with --remote-debugging-port=0, local only).
 // Input (environment):
 //   OB_BOT  the Bot's id (its browser profile is ~/.obot/screens/<id>/profile)
 //   OB_REQ  JSON, one of:
@@ -10,6 +11,15 @@
 //     {mode: "fill", host, fields: [{target, value}]} -> {url, filled: [targets], missing: [targets]}
 //         target: "username" | "password" | "new_password" | "one_time_code" | "focused" | a CSS selector
 //     {mode: "navigate", url}                    -> {url}   (in the tab in front)
+//     {mode: "open_tab", url}                    -> {url}   (new tab)
+//     {mode: "screenshot"}                       -> {data}  (base64 JPEG, 1280x800)
+//     {mode: "click", x, y, button, count}       -> {ok: true}
+//     {mode: "move", x, y}                       -> {ok: true}
+//     {mode: "drag", x1, y1, x2, y2}             -> {ok: true}
+//     {mode: "scroll", x, y, direction, amount}  -> {ok: true}
+//     {mode: "type", text}                       -> {ok: true}
+//     {mode: "key", keys}                        -> {ok: true}
+//     {mode: "stream"}                           -> newline-delimited JSON frames/meta on stdout; input commands on stdin
 //     {mode: "images", sites}                    -> {url, images: [{src, alt, w, h, link}], protected}  pictures on the page
 //                                                   (none on a protected site: `sites` = Settings › Protected sites)
 //     {mode: "shield", sites}                    -> {fresh, shown}  covers code, pictures and files in every tab on a
@@ -23,7 +33,11 @@
 'use strict';
 const fs = require('fs');
 const os = require('os');
+const readline = require('readline');
 const { execFileSync } = require('child_process');
+
+const VIEW_W = 1280;
+const VIEW_H = 800;
 
 const done = (o) => {
   process.stdout.write(JSON.stringify(o) + '\n');
@@ -32,7 +46,7 @@ const done = (o) => {
 const NOT_OPEN = "The browser on your screen isn't open. Open the page with computer_open first.";
 
 // A minimal client for the browser's debugging protocol.
-function connect(url) {
+function connect(url, onEvent) {
   return new Promise((resolve, reject) => {
     const ws = new WebSocket(url);
     const waiting = new Map();
@@ -44,11 +58,15 @@ function connect(url) {
     };
     ws.onmessage = (e) => {
       const m = JSON.parse(e.data);
-      const w = m.id && waiting.get(m.id);
-      if (!w) return;
-      waiting.delete(m.id);
-      if (m.error) w.reject(new Error(m.error.message));
-      else w.resolve(m.result);
+      if (m.id) {
+        const w = waiting.get(m.id);
+        if (!w) return;
+        waiting.delete(m.id);
+        if (m.error) w.reject(new Error(m.error.message));
+        else w.resolve(m.result);
+      } else if (m.method && onEvent) {
+        onEvent(m.method, m.params || {});
+      }
     };
     ws.onopen = () => {
       clearTimeout(timer);
@@ -58,13 +76,16 @@ function connect(url) {
             const id = ++next;
             waiting.set(id, { resolve: res, reject: rej });
             ws.send(JSON.stringify({ id, method, params }));
-            setTimeout(() => waiting.delete(id) && rej(new Error('timed out')), 8000);
+            setTimeout(() => waiting.delete(id) && rej(new Error('timed out')), 10000);
           });
         },
         close() {
           try {
             ws.close();
           } catch {}
+        },
+        onClose(fn) {
+          ws.onclose = fn;
         },
       });
     };
@@ -279,17 +300,124 @@ video, canvas, iframe, frame, embed, object, svg image { visibility: hidden !imp
 const short = (id) => id.slice(0, 6).toLowerCase();
 const BLANK = /^(about:blank|chrome:\/\/newtab|chrome:\/\/new-tab-page)/;
 
+// Map xdotool-style key names (Return, Tab, Page_Down, ctrl+l, ...) to CDP Input.dispatchKeyEvent
+// payloads (plus high-level browser/editing actions so headless Chrome on macOS handles shortcuts).
+const SPECIAL_KEYS = {
+  return: ['Enter', 'Enter', 13, '\r'],
+  enter: ['Enter', 'Enter', 13, '\r'],
+  kp_enter: ['Enter', 'NumpadEnter', 13, '\r'],
+  tab: ['Tab', 'Tab', 9, ''],
+  escape: ['Escape', 'Escape', 27, ''],
+  esc: ['Escape', 'Escape', 27, ''],
+  backspace: ['Backspace', 'Backspace', 8, ''],
+  delete: ['Delete', 'Delete', 46, ''],
+  space: [' ', 'Space', 32, ' '],
+  home: ['Home', 'Home', 36, ''],
+  end: ['End', 'End', 35, ''],
+  page_up: ['PageUp', 'PageUp', 33, ''],
+  prior: ['PageUp', 'PageUp', 33, ''],
+  page_down: ['PageDown', 'PageDown', 34, ''],
+  next: ['PageDown', 'PageDown', 34, ''],
+  up: ['ArrowUp', 'ArrowUp', 38, ''],
+  down: ['ArrowDown', 'ArrowDown', 40, ''],
+  left: ['ArrowLeft', 'ArrowLeft', 37, ''],
+  right: ['ArrowRight', 'ArrowRight', 39, ''],
+  insert: ['Insert', 'Insert', 45, ''],
+};
+
+const EDIT_COMMANDS = { a: 'selectAll', c: 'copy', x: 'cut', v: 'paste', z: 'undo', y: 'redo' };
+
+function parseKeySpec(combo, platform = process.platform) {
+  const parts = String(combo || '').split('+').filter(Boolean);
+  let modifiers = 0;
+  let main = parts[parts.length - 1] || '';
+  for (let i = 0; i < parts.length - 1; i++) {
+    const m = parts[i].toLowerCase();
+    if (m === 'alt' || m === 'option') modifiers |= 1;
+    else if (m === 'ctrl' || m === 'control') modifiers |= 2;
+    else if (m === 'super' || m === 'meta' || m === 'cmd' || m === 'command') modifiers |= 4;
+    else if (m === 'shift') modifiers |= 8;
+  }
+  const low = main.toLowerCase();
+  const isMac = platform === 'darwin';
+  const hasPrimary = (modifiers & (isMac ? 6 : 2)) !== 0; // Ctrl or Meta on macOS
+  if (hasPrimary && !(modifiers & 1) && !(modifiers & 8)) {
+    if (low === 't') return { browserAction: 'new_tab' };
+    if (low === 'w') return { browserAction: 'close_tab' };
+    if (low === 'r') return { browserAction: 'reload' };
+  }
+  if (((modifiers & 1) && low === 'left') || (isMac && (modifiers & 4) && low === 'left')) return { browserAction: 'back' };
+  if (((modifiers & 1) && low === 'right') || (isMac && (modifiers & 4) && low === 'right')) return { browserAction: 'forward' };
+  if (low === 'f5' && modifiers === 0) return { browserAction: 'reload' };
+
+  let key = main;
+  let code = '';
+  let windowsVirtualKeyCode = 0;
+  let text = '';
+  if (SPECIAL_KEYS[low]) {
+    [key, code, windowsVirtualKeyCode, text] = SPECIAL_KEYS[low];
+  } else if (/^f([1-9]|1[0-9]|2[0-4])$/.test(low)) {
+    const n = Number(low.slice(1));
+    key = 'F' + n;
+    code = key;
+    windowsVirtualKeyCode = 111 + n;
+  } else if (main.length === 1) {
+    const ch = (modifiers & 8) ? main.toUpperCase() : main;
+    key = ch;
+    const upper = main.toUpperCase();
+    if (/^[A-Z]$/.test(upper)) {
+      code = 'Key' + upper;
+      windowsVirtualKeyCode = upper.charCodeAt(0);
+    } else if (/^[0-9]$/.test(main)) {
+      code = 'Digit' + main;
+      windowsVirtualKeyCode = main.charCodeAt(0);
+    }
+    if ((modifiers & 7) === 0) text = ch;
+  }
+  const commands = [];
+  if (hasPrimary && !(modifiers & 1)) {
+    if ((modifiers & 8) && low === 'z') commands.push('redo');
+    else if (!(modifiers & 8) && EDIT_COMMANDS[low]) commands.push(EDIT_COMMANDS[low]);
+  }
+  // On macOS, Bots often send ctrl+a/c/v expecting Linux; translate primary shortcut modifier to Meta.
+  if (isMac && (modifiers & 2) && !(modifiers & 4) && commands.length) {
+    modifiers = (modifiers & ~2) | 4;
+  }
+  return { key, code, windowsVirtualKeyCode, modifiers, text, commands };
+}
+
+function scrollDelta(direction, amount) {
+  const px = Math.max(1, Math.min(30, Number(amount) || 5)) * 100;
+  if (direction === 'up') return { deltaX: 0, deltaY: -px };
+  if (direction === 'down') return { deltaX: 0, deltaY: px };
+  if (direction === 'left') return { deltaX: -px, deltaY: 0 };
+  if (direction === 'right') return { deltaX: px, deltaY: 0 };
+  return { deltaX: 0, deltaY: px };
+}
+
+async function ensureViewport(c) {
+  await c.send('Emulation.setDeviceMetricsOverride', { width: VIEW_W, height: VIEW_H, deviceScaleFactor: 1, mobile: false }).catch(() => {});
+}
+
 // Only run when screen.rs asks for something (the tests load this file just for the functions above).
 if (process.env.OB_REQ) (async () => {
-  if (typeof WebSocket !== 'function') done({ error: 'Controlling the browser needs Node.js 22 or newer inside Linux.' });
+  if (typeof WebSocket !== 'function') done({ error: 'Controlling the browser needs Node.js 22 or newer.' });
   const req = JSON.parse(process.env.OB_REQ || '{}');
   const profile = `${os.homedir()}/.obot/screens/${process.env.OB_BOT}/profile`;
   const portFile = `${profile}/DevToolsActivePort`;
   const http = (port, path, method = 'GET') => fetch(`http://127.0.0.1:${port}${path}`, { method });
+  const openTab = async (port, targetUrl) => {
+    const q = `/json/new?${encodeURIComponent(targetUrl)}`;
+    let r = await http(port, q, 'PUT');
+    if (!r.ok) r = await http(port, q, 'GET');
+    const created = await r.json();
+    if (created && created.id) await http(port, `/json/activate/${created.id}`).catch(() => {});
+    return created;
+  };
   // A browser that just started may still be writing its port or restoring tabs: wait a little.
   let port = '';
   let pages = null;
-  for (let i = 0; i < (req.mode === 'trim' ? 10 : 1); i++) {
+  for (let i = 0; i < (req.mode === 'trim' || req.mode === 'stream' ? 10 : 1); i++) {
     try {
       port = fs.readFileSync(portFile, 'utf8').split('\n')[0].trim();
       pages = await (await http(port, '/json/list')).json();
@@ -314,6 +442,12 @@ if (process.env.OB_REQ) (async () => {
   }
   pages = pages.filter((p) => p.type === 'page' && p.webSocketDebuggerUrl);
 
+  if (req.mode === 'open_tab') {
+    await openTab(port, req.url || 'about:blank');
+    await new Promise((r) => setTimeout(r, 1500));
+    done({ url: req.url || 'about:blank' });
+  }
+
   if (req.mode === 'shield') {
     let fresh = false;
     let shown = false;
@@ -330,6 +464,171 @@ if (process.env.OB_REQ) (async () => {
     done({ fresh, shown });
   }
 
+  // Live viewer mode (macOS CDP screencast + interactive pointer/keyboard/navigation bridge).
+  if (req.mode === 'stream') {
+    const emit = (obj) => process.stdout.write(JSON.stringify(obj) + '\n');
+    let cur = null; // { id, c }
+    let lastMeta = '';
+    let stopped = false;
+
+    const getPages = async () => {
+      try {
+        return (await (await http(port, '/json/list')).json()).filter((p) => p.type === 'page' && p.webSocketDebuggerUrl);
+      } catch {
+        return [];
+      }
+    };
+
+    const sendMeta = (list, fid) => {
+      const tabs = list.map((p) => ({ id: short(p.id), title: p.title || '', url: p.url || '', front: p.id === fid }));
+      const active = list.find((p) => p.id === fid) || list[0];
+      const payload = { type: 'meta', url: (active && active.url) || '', title: (active && active.title) || '', tabs };
+      const s = JSON.stringify(payload);
+      if (s !== lastMeta) {
+        lastMeta = s;
+        emit(payload);
+      }
+    };
+
+    const attach = async (page) => {
+      if (stopped || !page) return;
+      if (cur && cur.id === page.id) return;
+      if (cur) {
+        try {
+          await cur.c.send('Page.stopScreencast');
+        } catch {}
+        cur.c.close();
+        cur = null;
+      }
+      const c = await connect(page.webSocketDebuggerUrl, (method, params) => {
+        if (method === 'Page.screencastFrame' && params.data) {
+          c.send('Page.screencastFrameAck', { sessionId: params.sessionId }).catch(() => {});
+          emit({ type: 'frame', data: params.data });
+        }
+      });
+      cur = { id: page.id, c };
+      await c.send('Page.enable').catch(() => {});
+      await ensureViewport(c);
+      await c.send('Page.bringToFront').catch(() => {});
+      // Emit one immediate frame so static pages render right away before the next paint.
+      try {
+        const shot = await c.send('Page.captureScreenshot', { format: 'jpeg', quality: 70 });
+        if (shot && shot.data) emit({ type: 'frame', data: shot.data });
+      } catch {}
+      await c.send('Page.startScreencast', { format: 'jpeg', quality: 70, maxWidth: VIEW_W, maxHeight: VIEW_H, everyNthFrame: 1 }).catch(() => {});
+    };
+
+    const sync = async (preferId) => {
+      if (stopped) return;
+      const list = await getPages();
+      if (!list.length) {
+        const created = await openTab(port, 'about:blank').catch(() => null);
+        if (created) return sync(created.id);
+        return;
+      }
+      const target = (preferId && list.find((p) => p.id === preferId)) || list[0];
+      await attach(target).catch(() => {});
+      sendMeta(list, target.id);
+    };
+
+    await sync();
+    const timer = setInterval(() => sync().catch(() => {}), 1000);
+    const finish = async () => {
+      if (stopped) return;
+      stopped = true;
+      clearInterval(timer);
+      if (cur) {
+        try {
+          await cur.c.send('Page.stopScreencast');
+        } catch {}
+        cur.c.close();
+      }
+      process.exit(0);
+    };
+    process.on('SIGTERM', finish);
+    process.on('SIGINT', finish);
+
+    const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+    rl.on('close', finish);
+    rl.on('line', async (line) => {
+      if (!line.trim() || !cur) return;
+      let m;
+      try {
+        m = JSON.parse(line);
+      } catch {
+        return;
+      }
+      try {
+        const c = cur.c;
+        if (m.type === 'mouse') {
+          const x = Math.max(0, Math.min(VIEW_W - 1, Math.round(Number(m.x) || 0)));
+          const y = Math.max(0, Math.min(VIEW_H - 1, Math.round(Number(m.y) || 0)));
+          const modifiers = Number(m.modifiers) || 0;
+          if (m.kind === 'wheel') {
+            await c.send('Input.dispatchMouseEvent', { type: 'mouseWheel', x, y, deltaX: Number(m.deltaX) || 0, deltaY: Number(m.deltaY) || 0, modifiers });
+          } else {
+            const type = m.kind === 'down' ? 'mousePressed' : m.kind === 'up' ? 'mouseReleased' : 'mouseMoved';
+            const p = { type, x, y, modifiers };
+            if (m.kind === 'down' || m.kind === 'up') {
+              p.button = m.button || 'left';
+              p.clickCount = Number(m.clickCount) || 1;
+            } else if (m.buttons) {
+              p.buttons = Number(m.buttons) || 0;
+            }
+            await c.send('Input.dispatchMouseEvent', p);
+          }
+        } else if (m.type === 'key') {
+          const p = {
+            type: m.kind === 'up' ? 'keyUp' : 'rawKeyDown',
+            key: m.key || '',
+            code: m.code || '',
+            windowsVirtualKeyCode: Number(m.keyCode) || 0,
+            modifiers: Number(m.modifiers) || 0,
+          };
+          if (m.kind !== 'up' && m.text) {
+            p.type = 'keyDown';
+            p.text = m.text;
+            p.unmodifiedText = m.text;
+          }
+          if (m.kind !== 'up' && Array.isArray(m.commands) && m.commands.length) p.commands = m.commands;
+          await c.send('Input.dispatchKeyEvent', p);
+        } else if (m.type === 'text' && m.text) {
+          await c.send('Input.insertText', { text: String(m.text) });
+        } else if (m.type === 'nav') {
+          if (m.action === 'goto' && typeof m.url === 'string' && /^(https?:\/\/|about:blank)/i.test(m.url.trim())) {
+            await c.send('Page.navigate', { url: m.url.trim() });
+          } else if (m.action === 'reload') {
+            await c.send('Page.reload');
+          } else if (m.action === 'back' || m.action === 'forward') {
+            const h = await c.send('Page.getNavigationHistory');
+            const idx = h.currentIndex + (m.action === 'back' ? -1 : 1);
+            if (h.entries && h.entries[idx]) await c.send('Page.navigateToHistoryEntry', { entryId: h.entries[idx].id });
+          }
+          setTimeout(() => sync(cur && cur.id).catch(() => {}), 300);
+        } else if (m.type === 'tab') {
+          const list = await getPages();
+          if (m.action === 'new') {
+            const created = await openTab(port, m.url || 'about:blank');
+            if (created && created.id) await sync(created.id);
+          } else if (m.action === 'switch') {
+            const t = list.find((p) => short(p.id) === String(m.id || '').toLowerCase());
+            if (t) {
+              await http(port, `/json/activate/${t.id}`);
+              await sync(t.id);
+            }
+          } else if (m.action === 'close' && list.length > 1) {
+            const t = list.find((p) => short(p.id) === String(m.id || '').toLowerCase());
+            if (t) {
+              await http(port, `/json/close/${t.id}`);
+              await sync();
+            }
+          }
+        }
+      } catch {}
+    });
+    return;
+  }
+
   // The tab in front is the visible one. With several browser windows, the window title decides.
   let front = [];
   for (const p of pages) {
@@ -344,10 +643,24 @@ if (process.env.OB_REQ) (async () => {
     try {
       win = execFileSync('xdotool', ['getactivewindow', 'getwindowname'], { encoding: 'utf8', timeout: 3000 }).trim();
     } catch {}
-    front = front.filter(({ p }) => p.title && (win === p.title || win.startsWith(p.title + ' - ')));
-    // Longest title wins, so a "Login" tab doesn't match a window showing "Login - Portal".
-    const longest = Math.max(0, ...front.map(({ p }) => p.title.length));
-    front = front.filter(({ p }) => p.title.length === longest);
+    if (win) {
+      front = front.filter(({ p }) => p.title && (win === p.title || win.startsWith(p.title + ' - ')));
+      // Longest title wins, so a "Login" tab doesn't match a window showing "Login - Portal".
+      const longest = Math.max(0, ...front.map(({ p }) => p.title.length));
+      front = front.filter(({ p }) => p.title.length === longest);
+    } else {
+      // Headless / macOS: no X11 window manager; Chrome lists the active tab first.
+      front.slice(1).forEach(({ c }) => c.close());
+      front = [front[0]];
+    }
+  }
+  if (front.length === 0 && pages.length > 0) {
+    // Headless tabs can report hidden until explicitly brought to front.
+    try {
+      const c = await connect(pages[0].webSocketDebuggerUrl);
+      await c.send('Page.bringToFront').catch(() => {});
+      front = [{ p: pages[0], c }];
+    } catch {}
   }
   const frontId = front.length === 1 ? front[0].p.id : null;
 
@@ -389,7 +702,97 @@ if (process.env.OB_REQ) (async () => {
 
   if (!frontId) done({ error: "Can't tell which page is in front on your screen. Close extra browser windows or click on the page, then try again." });
   const { p, c } = front[0];
+
+  // Direct CDP screen actions (used on macOS where there is no X11/xdotool).
+  if (req.mode === 'screenshot') {
+    await ensureViewport(c);
+    const shot = await c.send('Page.captureScreenshot', { format: 'jpeg', quality: 75 });
+    if (!shot || !shot.data) done({ error: 'The screenshot came back empty' });
+    done({ data: shot.data });
+  }
+  if (req.mode === 'click') {
+    await ensureViewport(c);
+    const x = Number(req.x) || 0;
+    const y = Number(req.y) || 0;
+    const button = req.button || 'left';
+    const count = Math.max(1, Math.min(3, Number(req.count) || 1));
+    await c.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y });
+    for (let i = 1; i <= count; i++) {
+      await c.send('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button, clickCount: i });
+      await c.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button, clickCount: i });
+      if (i < count) await new Promise((r) => setTimeout(r, 60));
+    }
+    done({ ok: true });
+  }
+  if (req.mode === 'move') {
+    await ensureViewport(c);
+    await c.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: Number(req.x) || 0, y: Number(req.y) || 0 });
+    done({ ok: true });
+  }
+  if (req.mode === 'drag') {
+    await ensureViewport(c);
+    const x1 = Number(req.x1) || 0;
+    const y1 = Number(req.y1) || 0;
+    const x2 = Number(req.x2) || 0;
+    const y2 = Number(req.y2) || 0;
+    await c.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: x1, y: y1 });
+    await c.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: x1, y: y1, button: 'left', clickCount: 1 });
+    for (let i = 1; i <= 5; i++) {
+      await c.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: Math.round(x1 + ((x2 - x1) * i) / 5), y: Math.round(y1 + ((y2 - y1) * i) / 5), buttons: 1 });
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    await c.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: x2, y: y2, button: 'left', clickCount: 1 });
+    done({ ok: true });
+  }
+  if (req.mode === 'scroll') {
+    await ensureViewport(c);
+    const x = Number(req.x) || 0;
+    const y = Number(req.y) || 0;
+    const { deltaX, deltaY } = scrollDelta(req.direction, req.amount);
+    await c.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y });
+    await c.send('Input.dispatchMouseEvent', { type: 'mouseWheel', x, y, deltaX, deltaY });
+    done({ ok: true });
+  }
+  if (req.mode === 'type') {
+    await c.send('Input.insertText', { text: String(req.text || '') });
+    done({ ok: true });
+  }
+  if (req.mode === 'key') {
+    for (const combo of String(req.keys || '').trim().split(/\s+/).filter(Boolean)) {
+      const k = parseKeySpec(combo);
+      if (k.browserAction === 'new_tab') {
+        await openTab(port, 'about:blank');
+      } else if (k.browserAction === 'close_tab' && pages.length > 1) {
+        await http(port, `/json/close/${frontId}`);
+      } else if (k.browserAction === 'reload') {
+        await c.send('Page.reload');
+      } else if (k.browserAction === 'back' || k.browserAction === 'forward') {
+        const h = await c.send('Page.getNavigationHistory');
+        const idx = h.currentIndex + (k.browserAction === 'back' ? -1 : 1);
+        if (h.entries && h.entries[idx]) await c.send('Page.navigateToHistoryEntry', { entryId: h.entries[idx].id });
+      } else {
+        const down = {
+          type: k.text ? 'keyDown' : 'rawKeyDown',
+          key: k.key,
+          code: k.code,
+          windowsVirtualKeyCode: k.windowsVirtualKeyCode,
+          modifiers: k.modifiers,
+        };
+        if (k.text) {
+          down.text = k.text;
+          down.unmodifiedText = k.text;
+        }
+        if (k.commands && k.commands.length) down.commands = k.commands;
+        await c.send('Input.dispatchKeyEvent', down);
+        await c.send('Input.dispatchKeyEvent', { type: 'keyUp', key: k.key, code: k.code, windowsVirtualKeyCode: k.windowsVirtualKeyCode, modifiers: k.modifiers });
+      }
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    done({ ok: true });
+  }
+
   if (req.mode === 'navigate') {
+    await ensureViewport(c);
     await c.send('Page.navigate', { url: req.url });
     await new Promise((r) => setTimeout(r, 1500));
     done({ url: req.url });
