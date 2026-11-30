@@ -993,7 +993,7 @@ async fn computer_action(state: &Shared, bot_id: &str, info: &Info, name: &str, 
             // "key" too: a Bot that hasn't loaded this tool's details yet often guesses that name.
             let keys = args.get("keys").or_else(|| args.get("key")).and_then(Value::as_str).unwrap_or("").trim().to_string();
             if !valid_keys(&keys) {
-                return Err("keys must be xdotool key names like Return, ctrl+l, ctrl+shift+t, Page_Down (several separated by spaces)".into());
+                return Err("keys must be xdotool key names like Return, ctrl+a, ctrl+shift+t, Page_Down (several separated by spaces)".into());
             }
             if is_cdp() {
                 browser_run(&cfg, info.display, bot_id, json!({"mode": "key", "keys": keys})).await?;
@@ -1097,12 +1097,12 @@ async fn computer_action(state: &Shared, bot_id: &str, info: &Info, name: &str, 
 pub fn tool_definitions() -> Vec<Value> {
     let xy = |desc: &str| json!({"type": "integer", "description": desc});
     vec![
-        json!({"name": "computer_screenshot", "description": "See your own computer screen (a 1280 x 800 Linux desktop with a Chromium browser). The user can watch it live and take over. Coordinates in the other computer_* tools are pixels on this screenshot, (0,0) = top left.", "inputSchema": {"type": "object", "properties": {}}}),
+        json!({"name": "computer_screenshot", "description": "See your own computer screen (1280 x 800, with a Chromium browser). The user can watch it live and take over. Coordinates in the other computer_* tools are pixels on this screenshot, (0,0) = top left.", "inputSchema": {"type": "object", "properties": {}}}),
         json!({"name": "computer_open", "description": "Open a web page in the browser on your screen, in the tab in front (or a new tab with new_tab:true, to keep the current page open). Returns a screenshot.", "inputSchema": {"type": "object", "properties": {"url": {"type": "string"}, "new_tab": {"type": "boolean"}}, "required": ["url"]}}),
         json!({"name": "computer_tabs", "description": "Manage the browser tabs on your screen: action list (each tab's id, title and address), switch or close (with the tab's id), or close_others (close every tab except the one in front). Close tabs you're done with. Returns a screenshot.", "inputSchema": {"type": "object", "properties": {"action": {"type": "string", "enum": ["list", "switch", "close", "close_others"]}, "id": {"type": "string"}}, "required": ["action"]}}),
         json!({"name": "computer_click", "description": "Click on your screen at (x, y). Returns a screenshot.", "inputSchema": {"type": "object", "properties": {"x": xy("pixels from the left"), "y": xy("pixels from the top"), "button": {"type": "string", "enum": ["left", "right", "middle"]}, "count": {"type": "integer", "description": "2 = double click"}}, "required": ["x", "y"]}}),
         json!({"name": "computer_type", "description": "Type text on your screen (into whatever has focus; click a field first). Returns a screenshot.", "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]}}),
-        json!({"name": "computer_key", "description": "Press keys on your screen, e.g. 'Return', 'Tab', 'ctrl+l', 'ctrl+t', 'Page_Down', 'BackSpace'. Several presses: separate with spaces. Returns a screenshot.", "inputSchema": {"type": "object", "properties": {"keys": {"type": "string"}}, "required": ["keys"]}}),
+        json!({"name": "computer_key", "description": "Press keys on your screen, e.g. 'Return', 'Tab', 'ctrl+a', 'ctrl+t', 'Page_Down', 'BackSpace'. Several presses: separate with spaces. To go to an address, use computer_open. Returns a screenshot.", "inputSchema": {"type": "object", "properties": {"keys": {"type": "string"}}, "required": ["keys"]}}),
         json!({"name": "computer_scroll", "description": "Scroll at (x, y). Returns a screenshot.", "inputSchema": {"type": "object", "properties": {"x": xy("pixels from the left"), "y": xy("pixels from the top"), "direction": {"type": "string", "enum": ["up", "down", "left", "right"]}, "amount": {"type": "integer", "description": "steps, default 5"}}, "required": ["x", "y", "direction"]}}),
         json!({"name": "computer_move", "description": "Move the pointer to (x, y) without clicking (e.g. to hover a menu). Returns a screenshot.", "inputSchema": {"type": "object", "properties": {"x": xy("pixels from the left"), "y": xy("pixels from the top")}, "required": ["x", "y"]}}),
         json!({"name": "computer_drag", "description": "Drag with the left button from one point to another. Returns a screenshot.", "inputSchema": {"type": "object", "properties": {"from_x": {"type": "integer"}, "from_y": {"type": "integer"}, "to_x": {"type": "integer"}, "to_y": {"type": "integer"}}, "required": ["from_x", "from_y", "to_x", "to_y"]}}),
@@ -1290,6 +1290,7 @@ console.log(JSON.stringify(['https://teams.microsoft.com/v2/', 'http://microsoft
             r#"console.log(JSON.stringify({
   ret: parseKeySpec('Return', 'darwin'),
   newTab: parseKeySpec('ctrl+t', 'darwin'),
+  address: parseKeySpec('ctrl+l', 'darwin'),
   selectAll: parseKeySpec('ctrl+a', 'darwin'),
   pageDown: parseKeySpec('Page_Down', 'darwin'),
   down: scrollDelta('down', 4),
@@ -1299,6 +1300,8 @@ console.log(JSON.stringify(['https://teams.microsoft.com/v2/', 'http://microsoft
         assert_eq!(v["ret"]["key"], "Enter");
         assert_eq!(v["ret"]["windowsVirtualKeyCode"], 13);
         assert_eq!(v["newTab"]["browserAction"], "new_tab");
+        // No address bar: refused, so a URL typed next can't land in the page and Return submit it.
+        assert_eq!(v["address"]["browserAction"], "address");
         assert_eq!(v["selectAll"]["commands"][0], "selectAll");
         assert_eq!(v["selectAll"]["modifiers"], 4);
         assert_eq!(v["pageDown"]["key"], "PageDown");

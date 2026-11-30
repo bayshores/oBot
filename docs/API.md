@@ -577,7 +577,7 @@ and its logins are kept.
 The bot gets these MCP tools (each returns a screenshot): `computer_screenshot`,
 `computer_click {x,y,button?,count?}`, `computer_move {x,y}`, `computer_drag {from_x,from_y,to_x,to_y}`,
 `computer_scroll {x,y,direction,amount?}`, `computer_type {text}`, `computer_key {keys}` (xdotool
-names like `ctrl+l`), `computer_open {url, new_tab?}` (opens in the tab in front unless `new_tab`),
+names like `ctrl+a`; on a Mac's browser screen `ctrl+l` / `cmd+l` is refused: it has no address bar), `computer_open {url, new_tab?}` (opens in the tab in front unless `new_tab`),
 `computer_tabs {action: "list"|"switch"|"close"|"close_others", id?}` and `computer_wait {seconds?}`.
 `computer_images` (no screenshot) lists the pictures on the page in front: its `og:image` preview, then
 each picture at least 100 px, top to bottom, with its description, size, address and the page it links to.

@@ -347,6 +347,8 @@ function parseKeySpec(combo, platform = process.platform) {
     if (low === 't') return { browserAction: 'new_tab' };
     if (low === 'w') return { browserAction: 'close_tab' };
     if (low === 'r') return { browserAction: 'reload' };
+    // The address bar: this browser has none, and a URL typed next would go into the page.
+    if (low === 'l') return { browserAction: 'address' };
   }
   if (((modifiers & 1) && low === 'left') || (isMac && (modifiers & 4) && low === 'left')) return { browserAction: 'back' };
   if (((modifiers & 1) && low === 'right') || (isMac && (modifiers & 4) && low === 'right')) return { browserAction: 'forward' };
@@ -762,7 +764,9 @@ if (process.env.OB_REQ) (async () => {
   if (req.mode === 'key') {
     for (const combo of String(req.keys || '').trim().split(/\s+/).filter(Boolean)) {
       const k = parseKeySpec(combo);
-      if (k.browserAction === 'new_tab') {
+      if (k.browserAction === 'address') {
+        done({ error: `${combo} and the keys after it weren't pressed: this browser has no address bar. To go to an address, use computer_open.` });
+      } else if (k.browserAction === 'new_tab') {
         await openTab(port, 'about:blank');
       } else if (k.browserAction === 'close_tab' && pages.length > 1) {
         await http(port, `/json/close/${frontId}`);
