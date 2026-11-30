@@ -479,7 +479,8 @@ computer is offline or the switch is off, the tool answers at once that nothing 
   routine with nothing worth the user's attention replies with only the word `PASS`: nothing is posted, nobody is
   notified, and the run doesn't count towards pausing the routine for unread results (a test run always replies). A
   reply that ends with `PASS` after a note counts too, and a routine's replies are posted when its turn ends, so a note
-  written before a `PASS` isn't posted either. The main
+  written before a `PASS` isn't posted either. Messages it sent with `send_message` on the way are out of date by
+  then, so only its last reply is posted (the updates only when there is no such reply). The main
   conversation is told what routines posted at the start of its next message (`[oBot: Routines posted since your last
   turn in this conversation …]`). A check-in the Bot set for itself with `check_back_later` continues its work, so it
   still runs in the main conversation. Each routine run is a turn of its own (never merged with another routine).

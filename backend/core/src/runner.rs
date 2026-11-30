@@ -2645,9 +2645,15 @@ impl Turn {
     /// A routine's turn is over: post the replies that waited, unless it ended with PASS. A held
     /// run's replies wait in its log instead (`run_routine` posts them).
     async fn post_waiting(&mut self) {
-        let waiting = std::mem::take(&mut self.waiting);
+        let mut waiting = std::mem::take(&mut self.waiting);
         if std::mem::take(&mut self.passed) {
             return;
+        }
+        // What the Bot sent with send_message while it worked ("Still at it…") is old news once the
+        // run is over, and its last reply holds everything (send_message tells it so): post only that.
+        let update = |m: &Message| m.meta.get("update") == Some(&json!(true));
+        if waiting.iter().any(|m| !update(m)) {
+            waiting.retain(|m| !update(m));
         }
         if let Some(rt) = self.rt.as_ref().filter(|rt| rt.hold) {
             rt.log().held.extend(waiting);
@@ -3258,6 +3264,51 @@ mod tests {
         save("ls /no/such/folder");
         go().await;
         assert_eq!(runs(), 2);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A routine's messages wait until its run ends; by then the ones it sent on the way with
+    /// send_message are out of date, so only its last reply is posted.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_routine_posts_only_its_last_reply() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = std::env::temp_dir().join(format!("obot-updates-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("data")).unwrap();
+        let d = d.canonicalize().unwrap();
+        let fake = d.join("claude");
+        std::fs::write(
+            &fake,
+            r#"#!/bin/sh
+cat >/dev/null
+echo '{"type":"system","subtype":"init","session_id":"s1"}'
+send() {
+  echo '{"type":"assistant","message":{"id":"a'$1'","content":[{"type":"tool_use","id":"t'$1'","name":"mcp__obot__send_message","input":{"text":"'"$2"'"}}]}}'
+  echo '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t'$1'","content":"Sent."}]}}'
+}
+send 1 "Still at it."
+send 2 "Tap Approve on the Duo push."
+echo '{"type":"assistant","message":{"id":"a3","content":[{"type":"text","text":"Checked everything: nothing is due today."}]}}'
+echo '{"type":"result","subtype":"success","is_error":false,"session_id":"s1","total_cost_usd":0.01}'
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let st = crate::state::test_state(&d.join("data"));
+        {
+            let mut cfg = st.config.write().await;
+            cfg.workspace_root = d.join("bots").to_string_lossy().into();
+            cfg.claude_path = fake.to_string_lossy().into();
+            cfg.permission_mode = "allow_all".into();
+        }
+        let bot = crate::bots::create(&st, &crate::bots::NewBot { name: "Admin".into(), ..Default::default() }).await.unwrap();
+        let r = crate::db::Routine { id: "r1".into(), bot_id: bot.id.clone(), name: "Check-in".into(), prompt: "Check my classes".into(), schedule: json!({"kind":"daily","time":"08:00"}), enabled: true, ..Default::default() };
+        st.db.upsert_routine(&r).unwrap();
+        run_routine(&st, &bot.id, "r1", false, Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false))).await;
+        let said: Vec<String> = st.db.list_messages(&bot.id, None, 50).unwrap().into_iter().filter(|m| m.role == "bot").map(|m| m.text).collect();
+        assert_eq!(said, vec!["Checked everything: nothing is due today."]);
+        assert_eq!(st.db.get_bot(&bot.id).unwrap().unwrap().unread, 1);
         let _ = std::fs::remove_dir_all(&d);
     }
 
