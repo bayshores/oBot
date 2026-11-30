@@ -565,7 +565,9 @@ Each bot can have its own 1280×800 browser screen with a per-bot profile (`~/.o
 * **macOS** (`mode: "cdp"`): headless Chrome/Chromium (`--headless=new --use-mock-keychain --remote-debugging-port=0`),
   controlled and streamed live over Chrome DevTools Protocol (`browser.js`). Needs Google Chrome (or Chromium) and Node.js 22+.
   The app's viewer renders the JPEG screencast on a `<canvas>` with a slim navigation/tab bar and forwards mouse/keyboard/paste
-  input when the user chooses **Use screen**.
+  input when the user chooses **Use screen**. The browser sends the next frame only after the last one went out, so a
+  slow viewer gets fewer frames rather than a growing backlog. A browser started again is followed to its new port; when
+  the browser is gone for 3 seconds the stream ends and the viewer says so.
 * **Windows (WSL) / Linux** (`mode: "vnc"`): a virtual display (`Xvfb`, 1280×800) with `openbox`, Chrome/Chromium, and
   `x11vnc` on 127.0.0.1 only. Each screen keeps its process group in `~/.obot/screens/<bot>/screen.pgid`. At start, a server
   stops only its own Bots' leftover screens, and skips display numbers another program is using. The app's viewer uses noVNC.

@@ -75,6 +75,8 @@ function connect(url, onEvent) {
       resolve({
         send(method, params = {}) {
           return new Promise((res, rej) => {
+            // A closed connection (its tab or the browser is gone) would only answer after the timeout.
+            if (ws.readyState !== WebSocket.OPEN) return rej(new Error('the page is gone'));
             const id = ++next;
             waiting.set(id, { resolve: res, reject: rej });
             ws.send(JSON.stringify({ id, method, params }));
@@ -399,6 +401,13 @@ function scrollDelta(direction, amount) {
   return { deltaX: 0, deltaY: px };
 }
 
+// Passes a screencast frame on, and lets the browser send the next one only once this one is out:
+// a slow viewer (a phone far away) then gets fewer frames instead of an ever longer, later queue.
+function passFrame(out, data, ack) {
+  if (out.write(JSON.stringify({ type: 'frame', data }) + '\n')) ack();
+  else out.once('drain', ack);
+}
+
 async function ensureViewport(c) {
   await c.send('Emulation.setDeviceMetricsOverride', { width: VIEW_W, height: VIEW_H, deviceScaleFactor: 1, mobile: false }).catch(() => {});
 }
@@ -409,7 +418,8 @@ if (process.env.OB_REQ) (async () => {
   const req = JSON.parse(process.env.OB_REQ || '{}');
   const profile = `${os.homedir()}/.obot/screens/${process.env.OB_BOT}/profile`;
   const portFile = `${profile}/DevToolsActivePort`;
-  const http = (port, path, method = 'GET') => fetch(`http://127.0.0.1:${port}${path}`, { method });
+  // A browser that hangs gives an error after a while instead of a wait that never ends.
+  const http = (port, path, method = 'GET') => fetch(`http://127.0.0.1:${port}${path}`, { method, signal: AbortSignal.timeout(5000) });
   const openTab = async (port, targetUrl) => {
     const q = `/json/new?${encodeURIComponent(targetUrl)}`;
     let r = await http(port, q, 'PUT');
@@ -474,12 +484,21 @@ if (process.env.OB_REQ) (async () => {
     let cur = null; // { id, c }
     let lastMeta = '';
     let stopped = false;
+    let misses = 0; // checks in a row that couldn't reach the browser
 
+    // The browser's tabs, or null when it can't be reached. A browser started again (after a
+    // crash, or after the screen was off) has a new port: follow it.
     const getPages = async () => {
       try {
+        const now = fs.readFileSync(portFile, 'utf8').split('\n')[0].trim();
+        if (now !== port) {
+          port = now;
+          if (cur) cur.c.close();
+          cur = null;
+        }
         return (await (await http(port, '/json/list')).json()).filter((p) => p.type === 'page' && p.webSocketDebuggerUrl);
       } catch {
-        return [];
+        return null;
       }
     };
 
@@ -506,8 +525,7 @@ if (process.env.OB_REQ) (async () => {
       }
       const c = await connect(page.webSocketDebuggerUrl, (method, params) => {
         if (method === 'Page.screencastFrame' && params.data) {
-          c.send('Page.screencastFrameAck', { sessionId: params.sessionId }).catch(() => {});
-          emit({ type: 'frame', data: params.data });
+          passFrame(process.stdout, params.data, () => c.send('Page.screencastFrameAck', { sessionId: params.sessionId }).catch(() => {}));
         }
       });
       cur = { id: page.id, c };
@@ -522,21 +540,7 @@ if (process.env.OB_REQ) (async () => {
       await c.send('Page.startScreencast', { format: 'jpeg', quality: 70, maxWidth: VIEW_W, maxHeight: VIEW_H, everyNthFrame: 1 }).catch(() => {});
     };
 
-    const sync = async (preferId) => {
-      if (stopped) return;
-      const list = await getPages();
-      if (!list.length) {
-        const created = await openTab(port, 'about:blank').catch(() => null);
-        if (created) return sync(created.id);
-        return;
-      }
-      const target = (preferId && list.find((p) => p.id === preferId)) || list[0];
-      await attach(target).catch(() => {});
-      sendMeta(list, target.id);
-    };
-
-    await sync();
-    const timer = setInterval(() => sync().catch(() => {}), 1000);
+    let timer = null;
     const finish = async () => {
       if (stopped) return;
       stopped = true;
@@ -549,6 +553,37 @@ if (process.env.OB_REQ) (async () => {
       }
       process.exit(0);
     };
+
+    const doSync = async (preferId) => {
+      if (stopped) return;
+      const list = await getPages();
+      if (!list) {
+        // The browser is gone (the screen was turned off, or it crashed): end, so the viewer says so
+        // and can connect again, instead of showing the last picture as live.
+        if (++misses >= 3) await finish();
+        return;
+      }
+      misses = 0;
+      if (!list.length) {
+        const created = await openTab(port, 'about:blank').catch(() => null);
+        if (created && created.id) return doSync(created.id);
+        return;
+      }
+      const target = (preferId && list.find((p) => p.id === preferId)) || list[0];
+      await attach(target).catch(() => {});
+      sendMeta(list, target.id);
+    };
+    // One at a time: two at once could each start a screencast and leave one running.
+    let queue = Promise.resolve();
+    let queued = 0;
+    const sync = (preferId) => {
+      queued++;
+      queue = queue.then(() => doSync(preferId)).catch(() => {}).finally(() => queued--);
+      return queue;
+    };
+
+    await sync();
+    timer = setInterval(() => queued || sync(), 1000);
     process.on('SIGTERM', finish);
     process.on('SIGINT', finish);
 
@@ -610,7 +645,7 @@ if (process.env.OB_REQ) (async () => {
           }
           setTimeout(() => sync(cur && cur.id).catch(() => {}), 300);
         } else if (m.type === 'tab') {
-          const list = await getPages();
+          const list = (await getPages()) || [];
           if (m.action === 'new') {
             const created = await openTab(port, m.url || 'about:blank');
             if (created && created.id) await sync(created.id);

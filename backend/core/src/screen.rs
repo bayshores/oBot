@@ -1260,6 +1260,72 @@ mod tests {
     }
 
     #[test]
+    fn the_browser_sends_the_next_frame_only_when_the_viewer_took_this_one() {
+        let v = node(
+            r#"const { Writable } = require('stream');
+const slow = new Writable({ highWaterMark: 16, write(chunk, enc, done) { setTimeout(done, 20); } });
+let acks = 0;
+passFrame(slow, 'x'.repeat(100), () => acks++);
+const before = acks;
+slow.on('drain', () => setImmediate(() => console.log(JSON.stringify({ before, after: acks }))));"#,
+        );
+        assert_eq!(v, json!({"before": 0, "after": 1}));
+    }
+
+    /// The live view ends when the Bot's browser goes away (turned off or crashed), so the app says
+    /// so instead of showing the last picture as live.
+    #[test]
+    fn the_live_view_ends_when_the_browser_is_gone() {
+        use std::io::{Read, Write};
+        use std::time::{Duration, Instant};
+        let home = std::env::temp_dir().join(format!("obot-stream-{}", std::process::id()));
+        let profile = home.join(".obot/screens/b1/profile");
+        std::fs::create_dir_all(&profile).unwrap();
+        // A stand-in for the browser's debugging port: it answers a few requests (no tabs), then is gone.
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        std::fs::write(profile.join("DevToolsActivePort"), format!("{}\n/devtools/browser/x\n", server.local_addr().unwrap().port())).unwrap();
+        server.set_nonblocking(true).unwrap();
+        let browser = std::thread::spawn(move || {
+            let (until, mut served) = (Instant::now() + Duration::from_secs(5), 0);
+            while served < 3 && Instant::now() < until {
+                match server.accept() {
+                    Ok((mut s, _)) => {
+                        let _ = s.set_nonblocking(false);
+                        let _ = s.read(&mut [0u8; 4096]);
+                        let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]");
+                        served += 1;
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(20)),
+                }
+            }
+        });
+        let mut child = std::process::Command::new("node")
+            .arg("-e")
+            .arg(BROWSER_JS)
+            .env("HOME", &home)
+            .env("OB_BOT", "b1")
+            .env("OB_REQ", r#"{"mode":"stream"}"#)
+            .stdin(std::process::Stdio::piped()) // the viewer stays connected
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .expect("this test needs Node.js on PATH");
+        browser.join().unwrap();
+        let start = Instant::now();
+        let ended = loop {
+            if child.try_wait().unwrap().is_some() {
+                break true;
+            }
+            if start.elapsed() > Duration::from_secs(20) {
+                let _ = child.kill();
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        let _ = std::fs::remove_dir_all(&home);
+        assert!(ended, "the live view kept running after its browser was gone");
+    }
+
+    #[test]
     fn a_protected_page_on_screen_comes_with_a_note() {
         let img = (String::new(), String::new());
         let on = super::Shot { image: img.clone(), protected: true };
