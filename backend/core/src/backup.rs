@@ -147,13 +147,13 @@ fn folder_basename(workdir: &str, fallback_name: &str) -> String {
     crate::this_computer::safe_folder_name(candidate)
 }
 
-/// Rewrite a Bot's working folder to live under this computer's `workspace_root`.
-fn local_workdir(workspace_root: &str, bot: &Bot) -> String {
+/// Rewrite a Bot's working folder to live under this computer's `workspace_root`, in a folder no
+/// other Bot works in (`taken`), e.g. "General Bot 2" when this computer has its own General Bot.
+fn local_workdir(workspace_root: &str, bot: &Bot, taken: &[String]) -> String {
     if bot.is_group() {
         return String::new();
     }
-    PathBuf::from(workspace_root)
-        .join(folder_basename(&bot.workdir, &bot.name))
+    crate::bots::free_dir(Path::new(workspace_root), &folder_basename(&bot.workdir, &bot.name), taken)
         .to_string_lossy()
         .into_owned()
 }
@@ -382,9 +382,13 @@ pub async fn import_bundle(st: &Shared, bundle: Bundle, include_secrets: bool) -
 
     let mut workdirs: std::collections::HashMap<String, PathBuf> = std::collections::HashMap::new();
     let mut imported_bot_ids: Vec<String> = vec![];
+    // Bot id -> working folder, for every Bot on this computer.
+    let mut in_use: std::collections::HashMap<String, String> = st.db.list_bots().unwrap_or_default().into_iter().map(|b| (b.id, b.workdir)).collect();
 
     for mut b in bundle.bots {
-        let dir = local_workdir(&workspace_root, &b);
+        let taken: Vec<String> = in_use.iter().filter(|(id, _)| **id != b.id).map(|(_, w)| w.clone()).collect();
+        let dir = local_workdir(&workspace_root, &b, &taken);
+        in_use.insert(b.id.clone(), dir.clone());
         if !b.is_group() && !dir.is_empty() {
             std::fs::create_dir_all(&dir).map_err(|e| format!("Couldn't create folder {dir}: {e}"))?;
             workdirs.insert(b.id.clone(), PathBuf::from(&dir));
@@ -681,8 +685,11 @@ mod tests {
             kind: String::new(),
             members: vec![],
         };
-        let got = local_workdir("/Users/sean/oBot", &bot);
+        let got = local_workdir("/Users/sean/oBot", &bot, &[]);
         assert_eq!(got, "/Users/sean/oBot/Life Admin");
+        // This computer already has a Bot working in that folder: the moved one gets its own.
+        let got = local_workdir("/Users/sean/oBot", &bot, &["/Users/sean/oBot/Life Admin".into()]);
+        assert_eq!(got, "/Users/sean/oBot/Life Admin 2");
     }
 
     #[test]

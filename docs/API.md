@@ -619,7 +619,7 @@ screen shows the cover too.
 * `GET /api/tailscale` → `{installed, running, needs_login, state, self, peers, port, serve: {serving_obot, serving_other, url}}`
 * `POST /api/tailscale/serve` (owner-only) `{enabled: bool}` → turns Tailscale Serve on (`tailscale serve --bg --yes <port>`) or off for oBot's port without overwriting other services; returns `{serving_obot, serving_other, url}`.
 * `GET /api/export?include_secrets=0|1` → portable JSON backup bundle (bots, messages, memories, routines, skills, chat pictures, settings, and optionally decrypted Vault/accounts for cross-OS migration).
-* `POST /api/import` (owner-only) `{bundle, include_secrets}` → snapshots existing data to `<data_dir>/backups/before-import-<ts>/`, rewrites Bot workdirs to this computer's `workspace_root`, clears old machine `session_id`s with a handoff note, merges items idempotently, and re-encrypts secrets into this computer's Vault key.
+* `POST /api/import` (owner-only) `{bundle, include_secrets}` → snapshots existing data to `<data_dir>/backups/before-import-<ts>/`, rewrites Bot workdirs to this computer's `workspace_root` (a folder another Bot here already uses gets " 2", " 3"…), clears old machine `session_id`s with a handoff note, merges items idempotently, and re-encrypts secrets into this computer's Vault key.
 * `POST /api/import/remote` (owner-only) `{include_secrets}` → pulls `GET /api/export` from this app's paired remote computer over Tailscale HTTPS and imports it locally.
 
 ## Desktop bridge (only inside the oBot desktop app)

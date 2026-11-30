@@ -1,7 +1,7 @@
 //! Creating, changing and deleting Bots. Shared by the API (the app's buttons) and by bots' own
 //! tools (a Bot that sets up or retires other Bots), so both follow the same rules.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 
@@ -45,17 +45,21 @@ pub fn free_color(db: &Db) -> String {
     SKINS[..8].iter().find(|c| !used.iter().any(|u| u == *c)).unwrap_or(&SKINS[0]).to_string()
 }
 
-/// Build a Bot and its working folder (not saved yet).
-pub fn build(db: &Db, cfg: &Config, b: &NewBot) -> anyhow::Result<Bot> {
-    let root = PathBuf::from(&cfg.workspace_root);
-    let used: Vec<String> = db.list_bots()?.into_iter().map(|b| b.workdir).collect();
-    let base = folder_name(&b.name);
-    let mut dir = root.join(&base);
+/// `root/base`, or `root/base 2`, `root/base 3`… when another Bot already works in it (`used`).
+pub fn free_dir(root: &Path, base: &str, used: &[String]) -> PathBuf {
+    let mut dir = root.join(base);
     let mut n = 2;
     while used.contains(&dir.to_string_lossy().into_owned()) {
         dir = root.join(format!("{base} {n}"));
         n += 1;
     }
+    dir
+}
+
+/// Build a Bot and its working folder (not saved yet).
+pub fn build(db: &Db, cfg: &Config, b: &NewBot) -> anyhow::Result<Bot> {
+    let used: Vec<String> = db.list_bots()?.into_iter().map(|b| b.workdir).collect();
+    let dir = free_dir(Path::new(&cfg.workspace_root), &folder_name(&b.name), &used);
     std::fs::create_dir_all(&dir)?;
     let now = now_ms();
     Ok(Bot {
