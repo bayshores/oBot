@@ -3304,18 +3304,23 @@
       };
       const btnName = (b) => (b === 2 ? 'right' : b === 1 ? 'middle' : 'left');
       let lastMove = 0;
+      // Pointer events always say 0 clicks (e.detail), so double and triple clicks are counted here.
+      let clicks = { n: 0, t: 0, x: 0, y: 0, b: -1 };
       canvas.addEventListener('pointerdown', (e) => {
         if (!ctl) return;
         e.preventDefault();
         canvas.focus();
         const p = pos(e);
-        send({ type: 'mouse', kind: 'down', x: p.x, y: p.y, button: btnName(e.button), clickCount: e.detail || 1, modifiers: mods(e) });
+        const now = performance.now();
+        const again = e.button === clicks.b && now - clicks.t < 500 && Math.abs(p.x - clicks.x) < 5 && Math.abs(p.y - clicks.y) < 5;
+        clicks = { n: again ? Math.min(clicks.n + 1, 3) : 1, t: now, x: p.x, y: p.y, b: e.button };
+        send({ type: 'mouse', kind: 'down', x: p.x, y: p.y, button: btnName(e.button), clickCount: clicks.n, modifiers: mods(e) });
       });
       canvas.addEventListener('pointerup', (e) => {
         if (!ctl) return;
         e.preventDefault();
         const p = pos(e);
-        send({ type: 'mouse', kind: 'up', x: p.x, y: p.y, button: btnName(e.button), clickCount: e.detail || 1, modifiers: mods(e) });
+        send({ type: 'mouse', kind: 'up', x: p.x, y: p.y, button: btnName(e.button), clickCount: clicks.n || 1, modifiers: mods(e) });
       });
       canvas.addEventListener('pointermove', (e) => {
         if (!ctl) return;
@@ -3343,7 +3348,10 @@
           const map = { a: 'selectAll', c: 'copy', x: 'cut', z: e.shiftKey ? 'redo' : 'undo', y: 'redo' };
           if (map[e.key.toLowerCase()]) cmds.push(map[e.key.toLowerCase()]);
         }
-        const text = e.key.length === 1 && !(m & 7) ? e.key : e.key === 'Enter' ? '\r' : '';
+        // A character typed with Option (Mac) or AltGr (Ctrl+Alt on Windows) is still text, like @ on many
+        // keyboards; with Cmd, or Ctrl alone, the key is a shortcut.
+        const shortcut = e.metaKey || (e.ctrlKey && !e.altKey);
+        const text = e.key.length === 1 && !shortcut ? e.key : e.key === 'Enter' ? '\r' : '';
         send({ type: 'key', kind: 'down', key: e.key, code: e.code, keyCode: e.keyCode || 0, text, modifiers: m, commands: cmds });
       });
       canvas.addEventListener('keyup', (e) => {
@@ -3431,6 +3439,8 @@
       ws.addEventListener('close', () => {
         if (cdp !== inst || closing) return;
         cdp = null;
+        // The screen was turned off: that message (with "Start it again") already says why.
+        if (status.dataset.kind === 'off') return;
         ctlBtn.disabled = true;
         msg.textContent = '';
         msg.append(h('div', null, 'The screen disconnected.'));
