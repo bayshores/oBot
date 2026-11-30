@@ -136,7 +136,8 @@ fn main() -> anyhow::Result<()> {
             return Ok(());
         }
         Some("pair") => {
-            let (code, _) = obot_core::security::new_pairing_code(&dir)?;
+            // Run on this computer itself, so this code can also let passwords move to a new computer.
+            let (code, _) = obot_core::security::new_pairing_code(&dir, true)?;
             print_pair_code(&code);
             return Ok(());
         }
@@ -227,7 +228,7 @@ fn main() -> anyhow::Result<()> {
         println!("    3. In the oBot app: Settings > Computer > Remote computer, enter that address");
         println!("       and this pairing code:");
         if terminal {
-            match obot_core::security::new_pairing_code(&server.state.data_dir) {
+            match obot_core::security::new_pairing_code(&server.state.data_dir, true) {
                 Ok((code, _)) => print_pair_code(&code),
                 Err(e) => println!("       (couldn't make a pairing code: {e})"),
             }

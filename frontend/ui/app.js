@@ -6511,7 +6511,9 @@
 
   function openMigrationModal() {
     const saved = savedComputer();
-    const st = { source: saved ? 'remote' : 'file', includeSecrets: true, file: null, busy: false, err: '', done: null };
+    const st = { source: saved ? 'remote' : 'file', includeSecrets: true, code: '', file: null, busy: false, err: '', done: null };
+    // Passwords and logins leave the other computer only with a pairing code made on it.
+    const needsCode = () => st.source === 'remote' && st.includeSecrets;
     const bodyEl = h('div');
     const errEl = h('div', { class: 'dialog-error', role: 'alert', hidden: true });
     const goBtn = h('button', { class: 'btn primary' }, 'Move Bots here');
@@ -6542,7 +6544,7 @@
         return;
       }
       goBtn.hidden = false;
-      goBtn.disabled = st.busy || (st.source === 'file' && !st.file);
+      goBtn.disabled = st.busy || (st.source === 'file' && !st.file) || (needsCode() && st.code.length !== 6);
       goBtn.textContent = st.busy ? 'Moving Bots…' : st.source === 'remote' ? `Bring from ${saved}` : 'Import backup file';
       if (saved) {
         const seg = h(
@@ -6590,7 +6592,10 @@
         );
       }
       const chk = h('input', { type: 'checkbox', checked: st.includeSecrets });
-      chk.addEventListener('change', () => (st.includeSecrets = chk.checked));
+      chk.addEventListener('change', () => {
+        st.includeSecrets = chk.checked;
+        paint();
+      });
       bodyEl.append(
         h(
           'label',
@@ -6599,6 +6604,25 @@
           chk
         )
       );
+      if (needsCode()) {
+        const codeIn = h('input', { class: 'field mono', type: 'text', inputmode: 'numeric', autocomplete: 'one-time-code', maxlength: '6', placeholder: '123456', value: st.code, 'aria-label': `Pairing code from ${saved}` });
+        codeIn.addEventListener('input', () => {
+          st.code = codeIn.value.replace(/\D/g, '').slice(0, 6);
+          if (codeIn.value !== st.code) codeIn.value = st.code;
+          goBtn.disabled = st.busy || st.code.length !== 6;
+        });
+        bodyEl.append(
+          h('label', { class: 'f-label' }, `Pairing code made on ${saved}`),
+          codeIn,
+          h(
+            'p',
+            { class: 'set-row-sub' },
+            `For your safety, passwords only leave ${saved} with a code made on ${saved} itself: open oBot there and choose Settings › Computer › Pair a new device, or run `,
+            h('span', { class: 'mono' }, 'obot-server pair'),
+            ' in a terminal there. A code made from your phone or this Mac won’t work.'
+          )
+        );
+      }
     };
     goBtn.addEventListener('click', async () => {
       st.busy = true;
@@ -6607,7 +6631,7 @@
       try {
         let res;
         if (st.source === 'remote') {
-          res = await home('/api/import/remote', { method: 'POST', body: { include_secrets: st.includeSecrets } });
+          res = await home('/api/import/remote', { method: 'POST', body: { include_secrets: st.includeSecrets, code: st.code } });
         } else {
           const text = await st.file.text();
           let bundle;
@@ -6863,8 +6887,11 @@
               : null,
             row(
               'Export backup',
-              pillBtn('Download backup', () => exportBackupFile(true)),
-              'Save a portable backup of your Bots, chats, memories, routines, skills and Vault.'
+              // Passwords leave a computer only from its own app (or with a code made there).
+              pillBtn('Download backup', () => exportBackupFile(isLocal)),
+              isLocal
+                ? 'Save a portable backup of your Bots, chats, memories, routines, skills and Vault.'
+                : `Save a portable backup of your Bots, chats, memories, routines and skills. Vault passwords and logins stay on ${savedComputer() || 'that computer'}: download the backup in oBot there to include them.`
             )
           )
         )

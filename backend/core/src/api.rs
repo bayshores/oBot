@@ -565,7 +565,7 @@ async fn pair_device(
     }
     let _guard = st.pair_lock.lock().await;
     match crate::security::check_pairing_code(&st.data_dir, &b.code) {
-        crate::security::PairCheck::Ok => {}
+        crate::security::PairCheck::Ok { .. } => {}
         crate::security::PairCheck::Wrong { tries_left } => {
             st.limiter.fail(&key);
             let msg = if tries_left == 0 {
@@ -605,10 +605,10 @@ async fn pair_device(
 }
 
 /// Settings › "Pair a new device": make a pairing code on this computer.
-async fn new_pair_code(State(st): State<Shared>) -> ApiResult<Json<Value>> {
+async fn new_pair_code(State(st): State<Shared>, axum::Extension(who): axum::Extension<AuthDevice>) -> ApiResult<Json<Value>> {
     let (code, expires_at) = {
         let _guard = st.pair_lock.lock().await;
-        crate::security::new_pairing_code(&st.data_dir)?
+        crate::security::new_pairing_code(&st.data_dir, who.0.is_none())?
     };
     // A phone pairs by opening this computer's private Tailscale address with the code after "#"
     // (the part after "#" never leaves the phone's browser). Shown as a QR code only when Tailscale
@@ -787,10 +787,41 @@ struct ExportQuery {
 
 /// Export all Bots, chats, memories, routines, skills, chat pictures, settings, and (when asked)
 /// Vault/account secrets so they can be imported on another computer (e.g. moving from Windows to Mac).
-async fn export_data(State(st): State<Shared>, Query(q): Query<ExportQuery>) -> ApiResult<Json<Value>> {
+async fn export_data(
+    State(st): State<Shared>,
+    axum::Extension(who): axum::Extension<AuthDevice>,
+    headers: HeaderMap,
+    Query(q): Query<ExportQuery>,
+) -> ApiResult<Json<Value>> {
     let include = matches!(q.include_secrets.as_deref(), Some("1" | "true" | "yes"));
+    if include && who.0.is_some() {
+        let code = headers.get(EXPORT_CODE_HEADER).and_then(|v| v.to_str().ok()).unwrap_or("");
+        check_export_code(&st, code).await?;
+    }
     let bundle = crate::backup::export_bundle(&st, include).await?;
     Ok(Json(serde_json::to_value(bundle).map_err(|e| bad(&e.to_string()))?))
+}
+
+/// Where a paired device sends the code that lets passwords leave this computer (a header, so it
+/// never ends up in a logged address).
+pub(crate) const EXPORT_CODE_HEADER: &str = "x-obot-code";
+
+/// Passwords, logins and connected accounts leave this computer for a paired device only with a
+/// pairing code made on this computer itself (its own oBot app, or `obot-server pair`), so a stolen
+/// phone, or a code made from one, can't take them.
+async fn check_export_code(st: &Shared, code: &str) -> ApiResult<()> {
+    let here = sysinfo::System::host_name().unwrap_or_else(|| "this computer".into());
+    let how = format!("make a pairing code on {here} itself (in oBot there: Settings › Computer › Pair a new device, or run `obot-server pair`)");
+    if code.trim().is_empty() {
+        return Err(forbidden(&format!("Passwords and logins need a code: {how}.")));
+    }
+    let _guard = st.pair_lock.lock().await;
+    match crate::security::check_pairing_code(&st.data_dir, code) {
+        crate::security::PairCheck::Ok { owner: true } => Ok(()),
+        crate::security::PairCheck::Ok { owner: false } => Err(forbidden(&format!("That code was made from a paired device, so it can't send passwords: {how}."))),
+        crate::security::PairCheck::Wrong { tries_left } if tries_left > 0 => Err(forbidden(&format!("Wrong code. {tries_left} tries left."))),
+        _ => Err(forbidden(&format!("That code no longer works: {how}."))),
+    }
 }
 
 #[derive(Deserialize)]
@@ -822,6 +853,8 @@ async fn import_data(
 struct ImportRemoteBody {
     #[serde(default = "default_true")]
     include_secrets: bool,
+    /// A pairing code made on the other computer itself: needed there to send passwords and logins.
+    code: String,
 }
 
 /// Pull Bots and data directly from the paired remote computer onto this computer (owner-only).
@@ -833,7 +866,7 @@ async fn import_remote_data(
     if who.0.is_some() {
         return Err(forbidden("Import data from this computer's own oBot app."));
     }
-    let res = crate::backup::import_from_remote(&st, b.include_secrets).await.map_err(|e| bad(&e))?;
+    let res = crate::backup::import_from_remote(&st, b.include_secrets, &b.code).await.map_err(|e| bad(&e))?;
     Ok(Json(res))
 }
 
@@ -3076,5 +3109,44 @@ mod approval_tests {
         assert_eq!(super::rule_at("Read files on Proled".into(), Some(&place), true), "Read files on Proled");
         assert_eq!(super::rule_at("Run git commands".into(), Some(&place), false), "", "auto-review off: nothing to save");
         assert_eq!(super::rule_at("Run git commands".into(), None, false), "Run git commands");
+    }
+}
+
+#[cfg(test)]
+mod export_tests {
+    use axum::extract::{Query, State};
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::Extension;
+
+    #[tokio::test]
+    async fn passwords_leave_for_a_device_only_with_a_code_made_here() {
+        let d = std::env::temp_dir().join(format!("ob-export-{}", crate::util::new_id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let st = crate::state::test_state(&d);
+        st.config.write().await.vault.push(crate::config::Secret { name: "KEY".into(), value: "top-secret-9".into(), description: String::new(), bots: None });
+        let export = |device: Option<&str>, code: &str, secrets: bool| {
+            let mut h = HeaderMap::new();
+            if !code.is_empty() {
+                h.insert(super::EXPORT_CODE_HEADER, code.parse().unwrap());
+            }
+            let q = super::ExportQuery { include_secrets: Some(if secrets { "1" } else { "0" }.into()) };
+            super::export_data(State(st.clone()), Extension(super::AuthDevice(device.map(String::from))), h, Query(q))
+        };
+        let has_secret = |r: super::ApiResult<axum::Json<serde_json::Value>>| r.ok().is_some_and(|j| j.0.to_string().contains("top-secret-9"));
+
+        // This computer's own app: no code needed.
+        assert!(has_secret(export(None, "", true).await));
+        // A paired device: refused without a code, or with a code made from a device.
+        assert_eq!(export(Some("phone"), "", true).await.err().map(|e| e.0), Some(StatusCode::FORBIDDEN));
+        let (from_device, _) = crate::security::new_pairing_code(&st.data_dir, false).unwrap();
+        assert!(!has_secret(export(Some("phone"), &from_device, true).await));
+        // With a code made on this computer itself: sent, once.
+        let (here, _) = crate::security::new_pairing_code(&st.data_dir, true).unwrap();
+        assert!(has_secret(export(Some("mac"), &here, true).await));
+        assert!(!has_secret(export(Some("mac"), &here, true).await), "a code works once");
+        // Without passwords, a device needs no code (and gets none).
+        let Ok(plain) = export(Some("phone"), "", false).await else { panic!("a device can export without passwords") };
+        assert!(!plain.0.to_string().contains("top-secret-9"));
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

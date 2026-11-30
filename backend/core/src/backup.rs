@@ -624,8 +624,9 @@ fn merge_settings(cfg: &mut Config, s: &PortableSettings) {
 }
 
 /// Pull a bundle directly from this app's saved remote computer (e.g. your Windows PC over
-/// Tailscale HTTPS) and import it into this computer.
-pub async fn import_from_remote(st: &Shared, include_secrets: bool) -> Result<Value, String> {
+/// Tailscale HTTPS) and import it into this computer. `code`: a pairing code made on that computer
+/// itself, which it needs before it sends passwords and logins.
+pub async fn import_from_remote(st: &Shared, include_secrets: bool, code: &str) -> Result<Value, String> {
     let conn = st.config.read().await.connection.clone();
     let url = conn.url.trim().trim_end_matches('/').to_string();
     let token = conn.token.trim().to_string();
@@ -633,18 +634,24 @@ pub async fn import_from_remote(st: &Shared, include_secrets: bool) -> Result<Va
         return Err("No remote computer is paired with this app. Pair it first, or import a backup file instead.".into());
     }
     let endpoint = format!("{url}/api/export?include_secrets={}", if include_secrets { "1" } else { "0" });
+    let code = code.trim().to_string();
     let bundle: Bundle = tokio::task::spawn_blocking(move || {
         let agent = ureq::AgentBuilder::new()
             .timeout_connect(Duration::from_secs(10))
             .timeout(Duration::from_secs(120))
             .build();
-        let resp = match agent.get(&endpoint).set("Authorization", &format!("Bearer {token}")).call() {
+        let resp = match agent.get(&endpoint).set("Authorization", &format!("Bearer {token}")).set(crate::api::EXPORT_CODE_HEADER, &code).call() {
             Ok(r) => r,
             Err(ureq::Error::Status(404, _)) => {
                 return Err("Your other computer is running an older version of oBot. Update it first in Settings › Updates, then try again.".into());
             }
             Err(ureq::Error::Status(401, _)) => {
                 return Err("This computer isn't paired with that PC anymore. Pair it again in Settings › Computer.".into());
+            }
+            // The other computer's own sentence (the code for passwords is missing or wrong).
+            Err(ureq::Error::Status(403, r)) => {
+                let v: Value = r.into_json().unwrap_or_default();
+                return Err(v["error"].as_str().unwrap_or("The other computer refused to send its data.").to_string());
             }
             Err(e) => return Err(format!("Couldn't reach the other computer: {e}")),
         };

@@ -246,7 +246,7 @@ UsageSum = { cost_usd, input, output, cache_read, cache_write, runs }
 | POST | /api/connection/test | `{url,token}` | `{ok:bool, error?:string, computer?:Computer}` (home only) |
 | POST | /api/connection/pair | `{url, code}` | `{ok, token?, computer?, error?}` (home only, not from a paired device): sends the code to `{url}/api/pair` with this computer's name. Then PUT /api/connection `{mode:"remote", url, token}` |
 | POST | /api/pair | `{code, device_name, platform?}` (**no token**; `platform` = "Mac" / "Windows PC" / "Linux PC" when the device is a computer running the oBot app) | `{token, device_id, computer}`; 401 `{error}` for a wrong/expired code ("Wrong code. N tries left.") |
-| POST | /api/pair/code | – | `{code:"123456", expires_at, link, qr}`: new pairing code (10 minutes, single use, 5 tries). Replaces the previous code. When Tailscale runs here, `link` is `https://<this computer>.ts.net/#pair=<code>` and `qr` an SVG QR code of it (else both `""`) |
+| POST | /api/pair/code | – | `{code:"123456", expires_at, link, qr}`: new pairing code (10 minutes, single use, 5 tries). Replaces the previous code. One made with the owner token (or `obot-server pair`) can also let a paired computer take passwords along (see `GET /api/export`). When Tailscale runs here, `link` is `https://<this computer>.ts.net/#pair=<code>` and `qr` an SVG QR code of it (else both `""`) |
 | GET | /api/push/key | – | `{key}`: this computer's VAPID public key (base64url) for `pushManager.subscribe` |
 | POST | /api/push/subscribe | the browser's `PushSubscription` JSON `{endpoint, keys:{p256dh, auth}}` | `{ok}`. Saved with the device that sent it (at most 20); removing the device removes it |
 | POST | /api/push/unsubscribe | `{endpoint}` | `{ok}` |
@@ -620,9 +620,9 @@ screen shows the cover too.
 
 * `GET /api/tailscale` → `{installed, running, needs_login, state, self, peers, port, serve: {serving_obot, serving_other, url}}`
 * `POST /api/tailscale/serve` (owner-only) `{enabled: bool}` → turns Tailscale Serve on (`tailscale serve --bg --yes <port>`) or off for oBot's port without overwriting other services; returns `{serving_obot, serving_other, url}`.
-* `GET /api/export?include_secrets=0|1` → portable JSON backup bundle (bots, messages, memories, routines, skills, chat pictures, settings, and optionally decrypted Vault/accounts for cross-OS migration).
+* `GET /api/export?include_secrets=0|1` → portable JSON backup bundle (bots, messages, memories, routines, skills, chat pictures, settings, and optionally decrypted Vault/accounts for cross-OS migration). With `include_secrets=1` a paired device must send header `X-Obot-Code`: a pairing code made on this computer itself (its own app's Settings › Computer › Pair a new device, or `obot-server pair`; a code made with a device token doesn't count), used up by the export. Else 403 `{error}` saying how to get one. The owner token needs no code.
 * `POST /api/import` (owner-only) `{bundle, include_secrets}` → snapshots existing data to `<data_dir>/backups/before-import-<ts>/`, rewrites Bot workdirs to this computer's `workspace_root` (a folder another Bot here already uses gets " 2", " 3"…), clears old machine `session_id`s with a handoff note, merges items idempotently, and re-encrypts secrets into this computer's Vault key.
-* `POST /api/import/remote` (owner-only) `{include_secrets}` → pulls `GET /api/export` from this app's paired remote computer over Tailscale HTTPS and imports it locally.
+* `POST /api/import/remote` (owner-only) `{include_secrets, code}` (`code`: that pairing code from the other computer, needed for its passwords) → pulls `GET /api/export` from this app's paired remote computer over Tailscale HTTPS and imports it locally.
 
 ## Desktop bridge (only inside the oBot desktop app)
 

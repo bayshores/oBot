@@ -88,6 +88,8 @@ Everything runs natively inside the Mac app — Bot screens (using Google Chrome
    - Turn on **Start oBot when I log in** and **Keep this Mac awake while plugged in** (only prevents sleep on AC power; display still sleeps).
    - Install [Tailscale](https://tailscale.com/download), turn on **Reach from your phone (Tailscale)**, and scan the QR code under **Paired devices** on your iPhone (then tap Share › **Add to Home Screen**).
    - Already have Bots on a Windows PC? Use **Move Bots to this Mac** to bring over your Bots, chats, memories, routines, skills, and Vault in one click.
+     For your safety, Vault passwords and connected accounts come along only with a pairing code made on the PC itself
+     (run `obot-server pair` there): a code made from your phone or the Mac won't work.
 
 Data on Mac lives in `~/Library/Application Support/oBot`, and Bot folders in `~/oBot`.
 

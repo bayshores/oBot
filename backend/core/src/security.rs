@@ -78,6 +78,10 @@ struct PairFile {
     code_hash: String,
     expires_at: i64,
     tries: u32,
+    /// Made on this computer itself (its own app or `obot-server pair`), not from a paired device:
+    /// only such a code lets passwords leave it (see `api::export_data`).
+    #[serde(default)]
+    owner: bool,
 }
 
 fn pair_path(data_dir: &Path) -> std::path::PathBuf {
@@ -96,18 +100,20 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 /// Make a new 6-digit pairing code (replaces any older one). Returns (code, expires_at ms).
-pub fn new_pairing_code(data_dir: &Path) -> anyhow::Result<(String, i64)> {
+/// `owner`: made on this computer itself (see `PairFile::owner`).
+pub fn new_pairing_code(data_dir: &Path, owner: bool) -> anyhow::Result<(String, i64)> {
     use rand::Rng;
     let code = format!("{:06}", rand::rngs::OsRng.gen_range(0..1_000_000u32));
     let expires_at = now_ms() + PAIR_CODE_TTL_MS;
-    let f = PairFile { code_hash: sha256_hex(&code), expires_at, tries: 0 };
+    let f = PairFile { code_hash: sha256_hex(&code), expires_at, tries: 0, owner };
     std::fs::create_dir_all(data_dir)?;
     write_private(&pair_path(data_dir), &serde_json::to_vec(&f)?)?;
     Ok((code, expires_at))
 }
 
 pub enum PairCheck {
-    Ok,
+    /// `owner`: the code was made on this computer itself.
+    Ok { owner: bool },
     Wrong { tries_left: u32 },
     /// No code, expired, or used up.
     NoCode,
@@ -128,7 +134,7 @@ pub fn check_pairing_code(data_dir: &Path, code: &str) -> PairCheck {
     let code: String = code.chars().filter(|c| c.is_ascii_digit()).collect();
     if constant_eq(&sha256_hex(&code), &f.code_hash) {
         let _ = std::fs::remove_file(&path);
-        return PairCheck::Ok;
+        return PairCheck::Ok { owner: f.owner };
     }
     f.tries += 1;
     if f.tries >= PAIR_CODE_MAX_TRIES {
@@ -318,14 +324,17 @@ mod tests {
     #[test]
     fn pairing_code_flow() {
         let dir = std::env::temp_dir().join(format!("oBot-pair-test-{}", random_token(8)));
-        let (code, _) = new_pairing_code(&dir).unwrap();
+        let (code, _) = new_pairing_code(&dir, false).unwrap();
         let wrong = if code == "000000" { "000001" } else { "000000" };
         assert!(matches!(check_pairing_code(&dir, wrong), PairCheck::Wrong { tries_left: 4 }));
-        assert!(matches!(check_pairing_code(&dir, &code), PairCheck::Ok));
+        assert!(matches!(check_pairing_code(&dir, &code), PairCheck::Ok { owner: false }));
         // single use
         assert!(matches!(check_pairing_code(&dir, &code), PairCheck::NoCode));
+        // a code made on this computer itself says so
+        let (code, _) = new_pairing_code(&dir, true).unwrap();
+        assert!(matches!(check_pairing_code(&dir, &code), PairCheck::Ok { owner: true }));
         // dies after 5 wrong tries
-        let (code, _) = new_pairing_code(&dir).unwrap();
+        let (code, _) = new_pairing_code(&dir, false).unwrap();
         let wrong = if code == "000000" { "000001" } else { "000000" };
         for _ in 0..5 {
             let _ = check_pairing_code(&dir, wrong);
