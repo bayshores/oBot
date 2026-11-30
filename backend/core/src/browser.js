@@ -39,8 +39,10 @@ const { execFileSync } = require('child_process');
 const VIEW_W = 1280;
 const VIEW_H = 800;
 
+// A blocking write: on macOS process.stdout.write to a pipe is asynchronous, and exiting right
+// after it cut every answer bigger than 64 KB (most screenshots) short.
 const done = (o) => {
-  process.stdout.write(JSON.stringify(o) + '\n');
+  fs.writeSync(1, JSON.stringify(o) + '\n');
   process.exit(0);
 };
 const NOT_OPEN = "The browser on your screen isn't open. Open the page with computer_open first.";

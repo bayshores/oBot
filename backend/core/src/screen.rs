@@ -1253,6 +1253,13 @@ mod tests {
     }
 
     #[test]
+    fn a_big_answer_arrives_whole() {
+        // A screenshot is often a few hundred KB; on macOS only the first 64 KB used to arrive.
+        let v = node("done({ data: 'x'.repeat(300000) })");
+        assert_eq!(v["data"].as_str().map(str::len), Some(300000));
+    }
+
+    #[test]
     fn a_protected_page_on_screen_comes_with_a_note() {
         let img = (String::new(), String::new());
         let on = super::Shot { image: img.clone(), protected: true };
