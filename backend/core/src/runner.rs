@@ -1540,18 +1540,15 @@ const MAX_CHANGE_NOTE: usize = 6000;
 
 /// Claude Code's native macOS Seatbelt sandbox settings: shell commands can write only in the Bot's
 /// folder, temp folders, and the user's opened project folders (`this_computer.folders`), and can't
-/// read oBot's own data folder or private keys/logins.
-fn mac_sandbox_setting(data_dir: &std::path::Path, folders: &[String]) -> Value {
+/// read oBot's own data (except the Bot's own skills) or private keys/logins. `auto_allow`: sandboxed
+/// commands run without asking (not under "Never allow").
+fn mac_sandbox_setting(data_dir: &std::path::Path, bot_id: &str, folders: &[String], auto_allow: bool) -> Value {
     let allow_write: Vec<String> = folders
         .iter()
         .filter_map(|f| crate::this_computer::check_folder(f, data_dir).ok())
         .map(|p| p.to_string_lossy().into_owned())
         .collect();
-    let mut deny_read: Vec<String> = vec![data_dir
-        .canonicalize()
-        .unwrap_or_else(|_| data_dir.to_path_buf())
-        .to_string_lossy()
-        .into_owned()];
+    let mut deny_read = data_deny_read(data_dir, bot_id);
     if let Some(home) = dirs::home_dir() {
         for dot in crate::this_computer::PRIVATE_DOTS {
             deny_read.push(home.join(dot).to_string_lossy().into_owned());
@@ -1559,12 +1556,34 @@ fn mac_sandbox_setting(data_dir: &std::path::Path, folders: &[String]) -> Value 
     }
     json!({
         "enabled": true,
-        "autoAllowBashIfSandboxed": true,
+        "autoAllowBashIfSandboxed": auto_allow,
         "filesystem": {
             "allowWrite": allow_write,
             "denyRead": deny_read,
         }
     })
+}
+
+/// oBot's data folder for sandboxed commands: everything in it (settings, Vault key, chats, other
+/// Bots' files) is unreadable except `bots/<bot_id>/skills-plugin`, where the Bot's skill scripts
+/// run from. Claude Code can't reopen a folder inside a denied one, so the other entries are listed
+/// one by one, plus oBot's own files that may not exist yet (so one made during the run is covered).
+fn data_deny_read(data_dir: &std::path::Path, bot_id: &str) -> Vec<String> {
+    let data = data_dir.canonicalize().unwrap_or_else(|_| data_dir.to_path_buf());
+    let mut out = Vec::new();
+    let mut all_but = |dir: &std::path::Path, keep: &str, known: &[&str]| {
+        let mut names: std::collections::BTreeSet<String> = known.iter().map(|s| s.to_string()).collect();
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            names.insert(e.file_name().to_string_lossy().into_owned());
+        }
+        names.remove(keep);
+        out.extend(names.into_iter().map(|n| dir.join(n).to_string_lossy().into_owned()));
+    };
+    let known = ["config.json", "vault.key", "pairing.json", "obot.db", "obot.db-wal", "obot.db-shm", "backups", "groups", "pages", "this-computer"];
+    all_but(&data, "bots", &known);
+    all_but(&data.join("bots"), bot_id, &[]);
+    all_but(&data.join("bots").join(bot_id), "skills-plugin", &["mcp.json", "persona.md", "memory-backup.json", "run-settings.json"]);
+    out
 }
 
 /// The user's "Always allow" rules (Settings › Permissions) as the `permissions` part of the run's
@@ -1886,12 +1905,15 @@ fn build_command(
         "hooks": { "Stop": hook("stop"), "PreCompact": hook("precompact"), "PostToolUse": after_ask },
         "permissions": allow_rules_setting(&cfg.allow_rules)
     });
+    // Sandboxed commands run without asking, except under "Never allow": there they'd still run
+    // (measured with Claude Code 2.1.332: dontAsk lets them through), so they're denied like the rest.
+    let auto_allow = mode != "dontAsk";
     if wsl {
         // Claude Code's sandbox (bubblewrap) works in WSL2: commands can only write inside the bot's folder.
-        settings["sandbox"] = json!({ "enabled": true, "autoAllowBashIfSandboxed": true });
+        settings["sandbox"] = json!({ "enabled": true, "autoAllowBashIfSandboxed": auto_allow });
     } else if cfg!(target_os = "macos") && cfg.mac_sandbox {
         // Claude Code's native macOS Seatbelt sandbox: commands stay inside the bot's folder + opened project folders.
-        settings["sandbox"] = mac_sandbox_setting(&state.data_dir, &cfg.this_computer.folders);
+        settings["sandbox"] = mac_sandbox_setting(&state.data_dir, &bot.id, &cfg.this_computer.folders, auto_allow);
     }
     if cfg!(target_os = "macos") {
         for f in &cfg.this_computer.folders {
@@ -3675,23 +3697,38 @@ echo '{"type":"result","subtype":"success","is_error":false,"session_id":"'$sid'
         std::fs::create_dir_all(&data).unwrap();
         std::fs::create_dir_all(&proj).unwrap();
 
+        std::fs::create_dir_all(data.join("bots/me/skills-plugin/skills/letter/scripts")).unwrap();
+        std::fs::create_dir_all(data.join("bots/other")).unwrap();
+        std::fs::write(data.join("bots/me/mcp.json"), "{}").unwrap();
+        std::fs::write(data.join("notes-made-later.txt"), "").unwrap();
+
         let s = mac_sandbox_setting(
             &data,
+            "me",
             &[
                 proj.to_string_lossy().into_owned(),
                 data.to_string_lossy().into_owned(), // must be rejected by check_folder
                 "/nonexistent-obot-test-dir".into(),
             ],
+            true,
         );
         assert_eq!(s["enabled"], true);
         assert_eq!(s["autoAllowBashIfSandboxed"], true);
         let allow: Vec<&str> = s["filesystem"]["allowWrite"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
         let proj_real = proj.canonicalize().unwrap().to_string_lossy().into_owned();
-        let data_real = data.canonicalize().unwrap().to_string_lossy().into_owned();
+        let data_real = data.canonicalize().unwrap();
         assert_eq!(allow, vec![proj_real.as_str()]);
         let deny: Vec<&str> = s["filesystem"]["denyRead"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
-        assert!(deny.contains(&data_real.as_str()));
+        let denied = |rel: &str| deny.contains(&data_real.join(rel).to_string_lossy().as_ref());
+        // oBot's secrets (also before they exist), anything else in the data folder, other Bots, this Bot's own files...
+        for rel in ["config.json", "vault.key", "obot.db", "obot.db-wal", "notes-made-later.txt", "bots/other", "bots/me/mcp.json", "bots/me/persona.md"] {
+            assert!(denied(rel), "{rel} must be denied");
+        }
+        // ...but not this Bot's skills, whose scripts its commands run.
+        assert!(!deny.iter().any(|p| data_real.join("bots/me/skills-plugin").starts_with(p)), "{deny:?}");
         assert!(deny.iter().any(|p| p.ends_with("/.ssh")));
+        // "Never allow": sandboxed commands are denied too.
+        assert_eq!(mac_sandbox_setting(&data, "me", &[], false)["autoAllowBashIfSandboxed"], false);
         let _ = std::fs::remove_dir_all(&base);
     }
 }

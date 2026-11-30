@@ -123,7 +123,7 @@ Data on Windows lives in `%APPDATA%\oBot` (settings, chats), and Bot folders in 
 * GitHub access is saved encrypted on the PC like the other connections, and only the Bots you pick can
   use it. Bots run `git` with the key passed in memory, so it's never written into a repository's settings.
 * **Permissions:** Settings › Computer › **Running actions on this computer** is *Ask every time* (default), *Always allow* or
-  *Never allow*. With *Ask every time*, **Auto-Review** (Settings › Permissions) approves low-risk actions by itself. It
+  *Never allow* (which also blocks sandboxed commands). With *Ask every time*, **Auto-Review** (Settings › Permissions) approves low-risk actions by itself. It
   judges how risky an action is, using your rules and your recent messages, and asks you about the risky ones (deleting
   outside the Bot's folder, logging in, passwords, payments, system changes) with an **Allow / Always allow / Deny** card. Sending
   email, inviting people, sharing Drive files and deleting always ask.
@@ -133,6 +133,9 @@ Data on Windows lives in `%APPDATA%\oBot` (settings, chats), and Bot folders in 
   Desktop, other projects, `.ssh`). The PC never connects to the Mac: the Mac's app asks the PC for work. Risky
   actions show the same **Allow / Always allow / Deny** card, marked **On <Mac's name> (your Mac)**. On a Windows or
   Linux device there is no sandbox, so every command asks.
+* **Sandbox commands** (Settings › Computer, on a Mac running the Bots): a Bot's shell commands can change files only in
+  its folder and the folders you add, and can't read oBot's settings, Vault key, chats or other Bots' files (only its
+  own skills, so their scripts run).
 * **Vault** passwords, secrets and the API key are encrypted with a key the system keeps (Windows DPAPI,
   the macOS Keychain, or a private file on Linux). Saved values are shown as `••••` if they ever appear
   in a chat or memory. Each Vault item and connected account can be limited to the Bots you pick.
