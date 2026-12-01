@@ -1338,8 +1338,9 @@ slow.on('drain', () => setImmediate(() => console.log(JSON.stringify({ before, a
     }
 
     /// A Bot screen on a Mac: the page stays 1280x800 after a helper's connection closes (the live
-    /// view used to get a squashed 1280x713 page and clicks ~90 px off), and a page that asks for
-    /// Touch ID doesn't freeze clicks (Duo's "Use Touch ID" did). Needs Chrome; skipped without it.
+    /// view used to get a squashed 1280x713 page and clicks ~90 px off), a page that asks for
+    /// Touch ID doesn't freeze clicks (Duo's "Use Touch ID" did), and a dropdown's list opens in the
+    /// page so a click can pick an option (Ecotime's didn't). Needs Chrome; skipped without it.
     #[test]
     fn a_bot_screen_page_is_1280x800_and_has_no_passkey_prompt() {
         use std::io::{Read, Write};
@@ -1349,7 +1350,8 @@ slow.on('drain', () => setImmediate(() => console.log(JSON.stringify({ before, a
         std::fs::create_dir_all(&profile).unwrap();
         // The page: a button that counts clicks, and a Touch ID request like Duo's, made only when the
         // browser says it can.
-        let page = r#"<!doctype html><button style="position:absolute;left:100px;top:100px;width:200px;height:50px" onclick="window.n=(window.n||0)+1">x</button><script>
+        let page = r#"<!doctype html><button style="position:absolute;left:100px;top:100px;width:200px;height:50px" onclick="window.n=(window.n||0)+1">x</button>
+<select id="s" style="position:absolute;left:100px;top:300px;width:150px"><option>0</option><option>1</option><option>2</option><option>3</option></select><script>
 if (window.PublicKeyCredential) navigator.credentials.get({publicKey: {challenge: new Uint8Array(32), userVerification: 'required',
   allowCredentials: [{type: 'public-key', id: new Uint8Array(16), transports: ['internal']}], timeout: 60000}});
 </script>"#;
@@ -1375,21 +1377,28 @@ if (window.PublicKeyCredential) navigator.credentials.get({publicKey: {challenge
         std::thread::sleep(std::time::Duration::from_millis(500));
         helper(json!({"mode": "navigate", "url": url}));
         helper(json!({"mode": "click", "x": 150, "y": 125}));
-        // Checked over a new connection, after the helper's closed.
-        let v = node(&format!(
-            r#"(async () => {{
+        // Read over a new connection, after the helper's closed.
+        let page_says = |js: &str| {
+            node(&format!(
+                r#"(async () => {{
   const port = require('fs').readFileSync({:?}, 'utf8').split('\n')[0].trim();
   const p = (await (await fetch(`http://127.0.0.1:${{port}}/json/list`)).json()).find((p) => p.type === 'page');
   const c = await connect(p.webSocketDebuggerUrl);
-  console.log(await evaluate(c, 'JSON.stringify({{size: innerWidth + "x" + innerHeight, passkeys: typeof PublicKeyCredential, clicks: window.n || 0}})'));
+  console.log(await evaluate(c, {js:?}));
   process.exit(0);
 }})()"#,
-            profile.join("DevToolsActivePort").display().to_string()
-        ));
+                profile.join("DevToolsActivePort").display().to_string()
+            ))
+        };
+        // Open the dropdown, then click option 2 where the list shows it.
+        helper(json!({"mode": "click", "x": 175, "y": 310}));
+        let at = page_says("(() => { const r = document.querySelectorAll('option')[2].getBoundingClientRect(); return JSON.stringify([Math.round(r.x + r.width / 2), Math.round(r.y + r.height / 2)]); })()");
+        helper(json!({"mode": "click", "x": at[0], "y": at[1]}));
+        let v = page_says("JSON.stringify({size: innerWidth + 'x' + innerHeight, passkeys: typeof PublicKeyCredential, clicks: window.n || 0, picked: document.getElementById('s').value})");
         let _ = browser.kill();
         let _ = browser.wait();
         let _ = std::fs::remove_dir_all(&home);
-        assert_eq!(v, json!({"size": "1280x800", "passkeys": "undefined", "clicks": 1}));
+        assert_eq!(v, json!({"size": "1280x800", "passkeys": "undefined", "clicks": 1, "picked": "2"}));
     }
 
     #[test]

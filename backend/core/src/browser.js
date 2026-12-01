@@ -408,6 +408,32 @@ function passFrame(out, data, ack) {
   else out.once('drain', ack);
 }
 
+// Runs inside the page: draws dropdown lists inside the page (Chrome's in-page "base-select" look).
+// A headless browser opens a normal dropdown's list in a window of its own that never shows on the
+// screen and takes the next clicks and keys, so no one could pick an option. Also covers the
+// page's frames that share its address.
+const DROPDOWNS = function () {
+  const add = (w) => {
+    try {
+      const d = w.document;
+      if (d && d.documentElement && !d.getElementById('__obot_select')) {
+        const s = d.createElement('style');
+        s.id = '__obot_select';
+        s.textContent = 'select, ::picker(select) { appearance: base-select; }';
+        d.documentElement.appendChild(s);
+      }
+      for (let i = 0; i < w.frames.length; i++) add(w.frames[i]);
+    } catch (e) {}
+  };
+  add(window);
+};
+
+// Gets the page in front ready for the screen: its size, and dropdowns that open on it.
+async function prepare(c) {
+  await fitWindow(c);
+  await evaluate(c, `(${DROPDOWNS})()`).catch(() => {});
+}
+
 // Sizes the browser window so the page is exactly VIEW_W x VIEW_H. Headless Chrome keeps room for a
 // toolbar it doesn't draw, so --window-size=1280,800 gives a 1280x713 page. A viewport override would
 // end when this connection closes (and take the live viewer's with it); the window size stays.
@@ -539,7 +565,7 @@ if (process.env.OB_REQ) (async () => {
       });
       cur = { id: page.id, c };
       await c.send('Page.enable').catch(() => {});
-      await fitWindow(c);
+      await prepare(c);
       await c.send('Page.bringToFront').catch(() => {});
       // Emit one immediate frame so static pages render right away before the next paint.
       try {
@@ -580,6 +606,8 @@ if (process.env.OB_REQ) (async () => {
       }
       const target = (preferId && list.find((p) => p.id === preferId)) || list[0];
       await attach(target).catch(() => {});
+      // A page that just opened gets its dropdowns fixed within a second.
+      if (cur) await evaluate(cur.c, `(${DROPDOWNS})()`).catch(() => {});
       sendMeta(list, target.id);
     };
     // One at a time: two at once could each start a screencast and leave one running.
@@ -753,13 +781,13 @@ if (process.env.OB_REQ) (async () => {
 
   // Direct CDP screen actions (used on macOS where there is no X11/xdotool).
   if (req.mode === 'screenshot') {
-    await fitWindow(c);
+    await prepare(c);
     const shot = await c.send('Page.captureScreenshot', { format: 'jpeg', quality: 75 });
     if (!shot || !shot.data) done({ error: 'The screenshot came back empty' });
     done({ data: shot.data });
   }
   if (req.mode === 'click') {
-    await fitWindow(c);
+    await prepare(c);
     const x = Number(req.x) || 0;
     const y = Number(req.y) || 0;
     const button = req.button || 'left';
@@ -773,12 +801,12 @@ if (process.env.OB_REQ) (async () => {
     done({ ok: true });
   }
   if (req.mode === 'move') {
-    await fitWindow(c);
+    await prepare(c);
     await c.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: Number(req.x) || 0, y: Number(req.y) || 0 });
     done({ ok: true });
   }
   if (req.mode === 'drag') {
-    await fitWindow(c);
+    await prepare(c);
     const x1 = Number(req.x1) || 0;
     const y1 = Number(req.y1) || 0;
     const x2 = Number(req.x2) || 0;
@@ -793,7 +821,7 @@ if (process.env.OB_REQ) (async () => {
     done({ ok: true });
   }
   if (req.mode === 'scroll') {
-    await fitWindow(c);
+    await prepare(c);
     const x = Number(req.x) || 0;
     const y = Number(req.y) || 0;
     const { deltaX, deltaY } = scrollDelta(req.direction, req.amount);
@@ -802,10 +830,12 @@ if (process.env.OB_REQ) (async () => {
     done({ ok: true });
   }
   if (req.mode === 'type') {
+    await prepare(c);
     await c.send('Input.insertText', { text: String(req.text || '') });
     done({ ok: true });
   }
   if (req.mode === 'key') {
+    await prepare(c);
     for (const combo of String(req.keys || '').trim().split(/\s+/).filter(Boolean)) {
       const k = parseKeySpec(combo);
       if (k.browserAction === 'address') {
@@ -842,7 +872,7 @@ if (process.env.OB_REQ) (async () => {
   }
 
   if (req.mode === 'navigate') {
-    await fitWindow(c);
+    await prepare(c);
     await c.send('Page.navigate', { url: req.url });
     await new Promise((r) => setTimeout(r, 1500));
     done({ url: req.url });
