@@ -209,6 +209,30 @@ pub fn find_node() -> Option<PathBuf> {
     vers.pop()
 }
 
+/// How a Bot screen's Chrome starts on macOS.
+/// - `WebAuth` off: a headless browser can't do Touch ID or passkeys, yet it says it can, and the
+///   passkey dialog it then opens is invisible but blocks every click and key on the page (Duo got
+///   stuck on "Use Touch ID"). Without it, sites offer their other sign-in options.
+/// - `--test-type` hides the "unsupported command-line flag" bar that flag would put over the page.
+fn mac_browser_args(profile: &std::path::Path) -> Vec<String> {
+    [
+        "--headless=new".to_string(),
+        format!("--user-data-dir={}", profile.display()),
+        "--no-first-run".into(),
+        "--no-default-browser-check".into(),
+        "--hide-crash-restore-bubble".into(),
+        "--disable-features=Translate".into(),
+        "--disable-blink-features=WebAuth".into(),
+        "--test-type".into(),
+        "--password-store=basic".into(),
+        "--use-mock-keychain".into(),
+        "--remote-debugging-port=0".into(),
+        format!("--window-size={WIDTH},{HEIGHT}"),
+        "about:blank".into(),
+    ]
+    .into()
+}
+
 fn mac_profile_dir(bot_id: &str) -> Result<PathBuf, String> {
     let home = dirs::home_dir().ok_or("Couldn't find your home folder")?;
     Ok(home.join(".obot").join("screens").join(bot_id).join("profile"))
@@ -573,19 +597,7 @@ impl Screens {
             mac_close_browser(&profile).await;
             mac_keep_logins(&profile);
             let mut cmd = Command::new(&browser);
-            cmd.args([
-                "--headless=new",
-                &format!("--user-data-dir={}", profile.display()),
-                "--no-first-run",
-                "--no-default-browser-check",
-                "--hide-crash-restore-bubble",
-                "--disable-features=Translate",
-                "--password-store=basic",
-                "--use-mock-keychain",
-                "--remote-debugging-port=0",
-                &format!("--window-size={WIDTH},{HEIGHT}"),
-                "about:blank",
-            ])
+            cmd.args(mac_browser_args(&profile))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -1323,6 +1335,61 @@ slow.on('drain', () => setImmediate(() => console.log(JSON.stringify({ before, a
         };
         let _ = std::fs::remove_dir_all(&home);
         assert!(ended, "the live view kept running after its browser was gone");
+    }
+
+    /// A Bot screen on a Mac: the page stays 1280x800 after a helper's connection closes (the live
+    /// view used to get a squashed 1280x713 page and clicks ~90 px off), and a page that asks for
+    /// Touch ID doesn't freeze clicks (Duo's "Use Touch ID" did). Needs Chrome; skipped without it.
+    #[test]
+    fn a_bot_screen_page_is_1280x800_and_has_no_passkey_prompt() {
+        use std::io::{Read, Write};
+        let Some(chrome) = super::find_mac_browser() else { return };
+        let home = std::env::temp_dir().join(format!("obot-fit-{}", std::process::id()));
+        let profile = home.join(".obot/screens/t1/profile");
+        std::fs::create_dir_all(&profile).unwrap();
+        // The page: a button that counts clicks, and a Touch ID request like Duo's, made only when the
+        // browser says it can.
+        let page = r#"<!doctype html><button style="position:absolute;left:100px;top:100px;width:200px;height:50px" onclick="window.n=(window.n||0)+1">x</button><script>
+if (window.PublicKeyCredential) navigator.credentials.get({publicKey: {challenge: new Uint8Array(32), userVerification: 'required',
+  allowCredentials: [{type: 'public-key', id: new Uint8Array(16), transports: ['internal']}], timeout: 60000}});
+</script>"#;
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://localhost:{}/", server.local_addr().unwrap().port());
+        std::thread::spawn(move || {
+            for mut s in server.incoming().flatten() {
+                let _ = s.read(&mut [0u8; 4096]);
+                let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}", page.len());
+            }
+        });
+        let mut browser = std::process::Command::new(chrome).args(super::mac_browser_args(&profile)).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap();
+        let helper = |req: Value| {
+            let out = std::process::Command::new("node").arg("-e").arg(BROWSER_JS).env("HOME", &home).env("OB_BOT", "t1").env("OB_REQ", req.to_string()).output().unwrap();
+            String::from_utf8_lossy(&out.stdout).to_string()
+        };
+        for _ in 0..50 {
+            if profile.join("DevToolsActivePort").exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        helper(json!({"mode": "navigate", "url": url}));
+        helper(json!({"mode": "click", "x": 150, "y": 125}));
+        // Checked over a new connection, after the helper's closed.
+        let v = node(&format!(
+            r#"(async () => {{
+  const port = require('fs').readFileSync({:?}, 'utf8').split('\n')[0].trim();
+  const p = (await (await fetch(`http://127.0.0.1:${{port}}/json/list`)).json()).find((p) => p.type === 'page');
+  const c = await connect(p.webSocketDebuggerUrl);
+  console.log(await evaluate(c, 'JSON.stringify({{size: innerWidth + "x" + innerHeight, passkeys: typeof PublicKeyCredential, clicks: window.n || 0}})'));
+  process.exit(0);
+}})()"#,
+            profile.join("DevToolsActivePort").display().to_string()
+        ));
+        let _ = browser.kill();
+        let _ = browser.wait();
+        let _ = std::fs::remove_dir_all(&home);
+        assert_eq!(v, json!({"size": "1280x800", "passkeys": "undefined", "clicks": 1}));
     }
 
     #[test]

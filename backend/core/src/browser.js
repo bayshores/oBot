@@ -408,8 +408,17 @@ function passFrame(out, data, ack) {
   else out.once('drain', ack);
 }
 
-async function ensureViewport(c) {
-  await c.send('Emulation.setDeviceMetricsOverride', { width: VIEW_W, height: VIEW_H, deviceScaleFactor: 1, mobile: false }).catch(() => {});
+// Sizes the browser window so the page is exactly VIEW_W x VIEW_H. Headless Chrome keeps room for a
+// toolbar it doesn't draw, so --window-size=1280,800 gives a 1280x713 page. A viewport override would
+// end when this connection closes (and take the live viewer's with it); the window size stays.
+async function fitWindow(c) {
+  try {
+    const [w, h] = await evaluate(c, '[innerWidth, innerHeight]');
+    if (w === VIEW_W && h === VIEW_H) return;
+    const { windowId, bounds } = await c.send('Browser.getWindowForTarget');
+    await c.send('Browser.setWindowBounds', { windowId, bounds: { windowState: 'normal' } }).catch(() => {});
+    await c.send('Browser.setWindowBounds', { windowId, bounds: { width: bounds.width + VIEW_W - w, height: bounds.height + VIEW_H - h } });
+  } catch {}
 }
 
 // Only run when screen.rs asks for something (the tests load this file just for the functions above).
@@ -530,7 +539,7 @@ if (process.env.OB_REQ) (async () => {
       });
       cur = { id: page.id, c };
       await c.send('Page.enable').catch(() => {});
-      await ensureViewport(c);
+      await fitWindow(c);
       await c.send('Page.bringToFront').catch(() => {});
       // Emit one immediate frame so static pages render right away before the next paint.
       try {
@@ -744,13 +753,13 @@ if (process.env.OB_REQ) (async () => {
 
   // Direct CDP screen actions (used on macOS where there is no X11/xdotool).
   if (req.mode === 'screenshot') {
-    await ensureViewport(c);
+    await fitWindow(c);
     const shot = await c.send('Page.captureScreenshot', { format: 'jpeg', quality: 75 });
     if (!shot || !shot.data) done({ error: 'The screenshot came back empty' });
     done({ data: shot.data });
   }
   if (req.mode === 'click') {
-    await ensureViewport(c);
+    await fitWindow(c);
     const x = Number(req.x) || 0;
     const y = Number(req.y) || 0;
     const button = req.button || 'left';
@@ -764,12 +773,12 @@ if (process.env.OB_REQ) (async () => {
     done({ ok: true });
   }
   if (req.mode === 'move') {
-    await ensureViewport(c);
+    await fitWindow(c);
     await c.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: Number(req.x) || 0, y: Number(req.y) || 0 });
     done({ ok: true });
   }
   if (req.mode === 'drag') {
-    await ensureViewport(c);
+    await fitWindow(c);
     const x1 = Number(req.x1) || 0;
     const y1 = Number(req.y1) || 0;
     const x2 = Number(req.x2) || 0;
@@ -784,7 +793,7 @@ if (process.env.OB_REQ) (async () => {
     done({ ok: true });
   }
   if (req.mode === 'scroll') {
-    await ensureViewport(c);
+    await fitWindow(c);
     const x = Number(req.x) || 0;
     const y = Number(req.y) || 0;
     const { deltaX, deltaY } = scrollDelta(req.direction, req.amount);
@@ -833,7 +842,7 @@ if (process.env.OB_REQ) (async () => {
   }
 
   if (req.mode === 'navigate') {
-    await ensureViewport(c);
+    await fitWindow(c);
     await c.send('Page.navigate', { url: req.url });
     await new Promise((r) => setTimeout(r, 1500));
     done({ url: req.url });

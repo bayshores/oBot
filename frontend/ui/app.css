@@ -1943,10 +1943,10 @@ textarea.field.rule-input { resize: none; min-height: 40px; line-height: 20px; p
 .bs-status[data-kind="ctl"] { color: var(--accent-text); }
 .bs-status[data-kind="ctl"]::before { background: var(--accent-text); }
 .bs-actions { display: flex; align-items: center; gap: 6px; flex: none; }
-.bs-stage { position: relative; width: 100%; aspect-ratio: 16 / 10; max-height: calc(100vh - 170px); background: #151517; border-radius: 12px; overflow: hidden; box-shadow: inset 0 0 0 1px var(--b3); transition: box-shadow .15s; }
+.bs-stage { position: relative; width: 100%; aspect-ratio: 16 / 10; flex: 0 1 auto; min-height: 0; background: #151517; border-radius: 12px; overflow: hidden; box-shadow: inset 0 0 0 1px var(--b3); transition: box-shadow .15s; }
 .bs-stage.controlling { box-shadow: inset 0 0 0 2px var(--accent-text); }
 .bs-stage > div:not(.bs-msg) { background: transparent !important; }
-.bs-canvas { display: block; width: 100%; height: 100%; object-fit: contain; outline: none; cursor: default; }
+.bs-canvas { position: absolute; inset: 0; display: block; width: 100%; height: 100%; object-fit: contain; outline: none; cursor: default; }
 .bs-stage.controlling .bs-canvas { cursor: pointer; }
 .bs-cdp-bar { display: flex; flex-direction: column; gap: 6px; flex: none; }
 .bs-cdp-nav { display: flex; align-items: center; gap: 6px; }

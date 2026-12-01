@@ -3294,12 +3294,17 @@
       const ws = new WebSocket(u.toString(), ['obot', 'obot.auth.' + (S.apiToken || '')]);
       const send = (obj) => ws.readyState === 1 && ws.send(JSON.stringify(obj));
       const mods = (e) => (e.altKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.metaKey ? 4 : 0) | (e.shiftKey ? 8 : 0);
+      // The picture is drawn as large as fits, centered (object-fit: contain), so a box that isn't
+      // 16:10 has bars on two sides: map the pointer through the picture, not the whole box.
       const pos = (e) => {
         const r = canvas.getBoundingClientRect();
-        if (!r.width || !r.height) return { x: 0, y: 0 };
+        const scale = Math.min(r.width / w, r.height / hgt);
+        if (!scale) return { x: 0, y: 0 };
+        const left = r.left + (r.width - w * scale) / 2;
+        const top = r.top + (r.height - hgt * scale) / 2;
         return {
-          x: Math.max(0, Math.min(w - 1, Math.round(((e.clientX - r.left) / r.width) * w))),
-          y: Math.max(0, Math.min(hgt - 1, Math.round(((e.clientY - r.top) / r.height) * hgt))),
+          x: Math.max(0, Math.min(w - 1, Math.round((e.clientX - left) / scale))),
+          y: Math.max(0, Math.min(hgt - 1, Math.round((e.clientY - top) / scale))),
         };
       };
       const btnName = (b) => (b === 2 ? 'right' : b === 1 ? 'middle' : 'left');
