@@ -468,6 +468,13 @@ async fn mac_host_set(login_item: Option<bool>, keep_awake: Option<bool>) -> Res
     Ok(mac_host::status_json().await)
 }
 
+/// The Mac menu bar icon (assets/tray.svg): black on clear, so macOS tints it white or black to
+/// match the menu bar like the other icons there.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn tray_icon() -> tauri::image::Image<'static> {
+    tauri::include_image!("icons/tray.png")
+}
+
 fn main() {
     // Claude Code starts this same program with `mcp-approve` to ask the user for permission.
     if std::env::args().nth(1).as_deref() == Some("mcp-approve") {
@@ -598,14 +605,13 @@ fn main() {
                     .item(&PredefinedMenuItem::separator(app)?)
                     .item(&quit_item)
                     .build()?;
-                let mut tray = TrayIconBuilder::with_id("obot-tray")
+                let _ = TrayIconBuilder::with_id("obot-tray")
                     .menu(&tray_menu)
                     .tooltip("oBot")
-                    .show_menu_on_left_click(true);
-                if let Some(icon) = app.default_window_icon() {
-                    tray = tray.icon(icon.clone());
-                }
-                let _ = tray.build(app);
+                    .icon(tray_icon())
+                    .icon_as_template(true)
+                    .show_menu_on_left_click(true)
+                    .build(app);
             }
             let builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url.parse()?))
                 .title("oBot")
@@ -666,6 +672,15 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_menu_bar_icon_is_one_black_shape_macos_can_tint() {
+        let icon = tray_icon();
+        assert_eq!((icon.width(), icon.height()), (36, 36), "18 points tall at 2x");
+        let px: Vec<&[u8]> = icon.rgba().chunks(4).collect();
+        assert!(px.iter().all(|p| p[..3] == [0, 0, 0]), "only black: macOS uses just the see-through part");
+        assert!(px.iter().any(|p| p[3] == 255) && px.iter().any(|p| p[3] == 0));
+    }
 
     #[test]
     fn share_links() {

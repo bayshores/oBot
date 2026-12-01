@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 18 18">
+  <!-- oBot's Mac menu bar icon: the ball bot from icon.svg as one black shape with its eyes cut out.
+       macOS tints it to match the menu bar (a template image). 18 points tall, drawn at 2x:
+       rsvg-convert -w 36 -h 36 assets/tray.svg -o desktop/icons/tray.png -->
+  <defs>
+    <mask id="eyes">
+      <rect width="18" height="18" fill="#fff"/>
+      <g transform="rotate(30 8.3 9.8)" fill="#000">
+        <rect x="4.75" y="7.1" width="2.8" height="5.4" rx="1.4"/>
+        <rect x="9.15" y="7.1" width="2.8" height="5.4" rx="1.4"/>
+      </g>
+    </mask>
+  </defs>
+  <circle cx="9" cy="9" r="8" fill="#000" mask="url(#eyes)"/>
+</svg>
