@@ -1401,6 +1401,75 @@ if (window.PublicKeyCredential) navigator.credentials.get({publicKey: {challenge
         assert_eq!(v, json!({"size": "1280x800", "passkeys": "undefined", "clicks": 1, "picked": "2"}));
     }
 
+    /// A Bot screen on a Mac: a site's "OK / Cancel" pop-up asked from a small toolbar frame (like
+    /// Ecotime's Complete button) shows on the page instead of freezing it, and its OK sends OK.
+    /// Needs Chrome; skipped without it.
+    #[test]
+    fn a_bot_screen_pop_up_shows_on_the_page_and_its_ok_answers() {
+        use std::io::{Read, Write};
+        let Some(chrome) = super::find_mac_browser() else { return };
+        let home = std::env::temp_dir().join(format!("obot-dialog-{}", std::process::id()));
+        let profile = home.join(".obot/screens/t1/profile");
+        std::fs::create_dir_all(&profile).unwrap();
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://localhost:{}/", server.local_addr().unwrap().port());
+        std::thread::spawn(move || {
+            for mut s in server.incoming().flatten() {
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let path = String::from_utf8_lossy(&buf[..n]).split_whitespace().nth(1).unwrap_or("/").to_string();
+                let page = match path.as_str() {
+                    "/bar" => r#"<a href="javascript:void(top.document.title='answer:'+confirm('I certify I have worked'))" style="position:absolute;left:10px;top:5px;width:100px;height:30px;display:block">Complete</a>"#,
+                    "/body" => "<p>timesheet</p>",
+                    _ => r#"<html><head><title>start</title></head><frameset rows="40,*"><frame src="/bar"><frame src="/body"></frameset></html>"#,
+                };
+                let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}", page.len());
+            }
+        });
+        let mut browser = std::process::Command::new(chrome).args(super::mac_browser_args(&profile)).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap();
+        let helper = |req: Value| {
+            let out = std::process::Command::new("node").arg("-e").arg(BROWSER_JS).env("HOME", &home).env("OB_BOT", "t1").env("OB_REQ", req.to_string()).output().unwrap();
+            String::from_utf8_lossy(&out.stdout).to_string()
+        };
+        for _ in 0..50 {
+            if profile.join("DevToolsActivePort").exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        helper(json!({"mode": "navigate", "url": url}));
+        let page_says = |js: &str| {
+            node(&format!(
+                r#"(async () => {{
+  const port = require('fs').readFileSync({:?}, 'utf8').split('\n')[0].trim();
+  const p = (await (await fetch(`http://127.0.0.1:${{port}}/json/list`)).json()).find((p) => p.type === 'page');
+  const c = await connect(p.webSocketDebuggerUrl);
+  console.log(JSON.stringify(await evaluate(c, {js:?}).catch((e) => String(e))));
+  process.exit(0);
+}})()"#,
+                profile.join("DevToolsActivePort").display().to_string()
+            ))
+        };
+        // Click Complete in the toolbar frame: the page answers Cancel at once and draws the pop-up
+        // in the big frame, where a screenshot and a click still work.
+        helper(json!({"mode": "click", "x": 60, "y": 20}));
+        let shot: Value = serde_json::from_str(&helper(json!({"mode": "screenshot"}))).unwrap_or_default();
+        let asked = page_says("(() => { const d = frames[1].document; const b = d.getElementById('__obot_dialog'); const ok = b && [...b.querySelectorAll('button')].find((e) => e.textContent === 'OK'); const r = ok && ok.getBoundingClientRect(); return JSON.stringify({title: document.title, text: b ? b.textContent : '', ok: r ? [Math.round(r.x + r.width / 2), Math.round(40 + r.y + r.height / 2)] : null}); })()");
+        let asked: Value = serde_json::from_str(asked.as_str().unwrap_or("{}")).unwrap_or_default();
+        let ok = asked["ok"].clone();
+        helper(json!({"mode": "click", "x": ok[0], "y": ok[1]}));
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let after = page_says("JSON.stringify({title: document.title, open: !!frames[1].document.getElementById('__obot_dialog')})");
+        let _ = browser.kill();
+        let _ = browser.wait();
+        let _ = std::fs::remove_dir_all(&home);
+        assert!(shot["data"].is_string(), "the screenshot failed: {shot}");
+        assert_eq!(asked["title"], "answer:false");
+        assert!(asked["text"].as_str().unwrap_or("").contains("I certify I have worked"), "no pop-up on the page: {asked}");
+        assert_eq!(after.as_str(), Some(r#"{"title":"answer:true","open":false}"#));
+    }
+
     #[test]
     fn a_protected_page_on_screen_comes_with_a_note() {
         let img = (String::new(), String::new());

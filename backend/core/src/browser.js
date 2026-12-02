@@ -408,30 +408,133 @@ function passFrame(out, data, ack) {
   else out.once('drain', ack);
 }
 
-// Runs inside the page: draws dropdown lists inside the page (Chrome's in-page "base-select" look).
-// A headless browser opens a normal dropdown's list in a window of its own that never shows on the
-// screen and takes the next clicks and keys, so no one could pick an option. Also covers the
-// page's frames that share its address.
-const DROPDOWNS = function () {
-  const add = (w) => {
+// Runs inside the page and its frames that share its address, so no one is stuck on the Bot's screen.
+// A headless browser opens two things in windows of their own that never show on the screen:
+// - A dropdown's list, which then takes the next clicks and keys. Lists are drawn inside the page
+//   instead (Chrome's in-page "base-select" look).
+// - A site's alert / confirm / prompt pop-up ("I certify I have worked..."), which freezes the whole
+//   page until it's answered, so every click, key and screenshot timed out. The page gets "Cancel" at
+//   once and the same pop-up is drawn on the page instead. Its OK repeats the click (or key or form
+//   send) that asked, this time answered OK (or with the typed text).
+const PAGE_FIXES = function () {
+  const wins = [];
+  const walk = (w) => {
     try {
-      const d = w.document;
-      if (d && d.documentElement && !d.getElementById('__obot_select')) {
-        const s = d.createElement('style');
-        s.id = '__obot_select';
-        s.textContent = 'select, ::picker(select) { appearance: base-select; }';
-        d.documentElement.appendChild(s);
-      }
-      for (let i = 0; i < w.frames.length; i++) add(w.frames[i]);
+      if (w.document) wins.push(w);
+      for (let i = 0; i < w.frames.length; i++) walk(w.frames[i]);
     } catch (e) {}
   };
-  add(window);
+  walk(window);
+  // The pop-up goes in the biggest document (a page made of frames has a small toolbar frame).
+  const host = () => {
+    const all = [];
+    const each = (w) => {
+      try {
+        const b = w.document.body;
+        if (b && b.tagName !== 'FRAMESET') all.push(w);
+        for (let i = 0; i < w.frames.length; i++) each(w.frames[i]);
+      } catch (e) {}
+    };
+    each(window.top);
+    if (!all.length) each(window);
+    return all.sort((a, b) => b.innerWidth * b.innerHeight - a.innerWidth * a.innerHeight)[0];
+  };
+  const show = (w, kind, message, value, src) => {
+    const h = host();
+    if (!h) return;
+    const d = h.document;
+    const old = d.getElementById('__obot_dialog');
+    if (old) old.remove();
+    const el = (tag, css, text) => {
+      const e = d.createElement(tag);
+      e.style.cssText = css;
+      if (text != null) e.textContent = text;
+      return e;
+    };
+    const box = el('div', 'all:initial;position:fixed;inset:0;z-index:2147483647;background:rgba(0,0,0,.3);display:flex;align-items:flex-start;justify-content:center');
+    box.id = '__obot_dialog';
+    const card = el('div', 'all:initial;display:block;margin-top:40px;width:min(440px,90vw);max-height:80vh;overflow:auto;box-sizing:border-box;padding:20px;background:#fff;color:#111;border-radius:12px;box-shadow:0 10px 40px rgba(0,0,0,.4);font:14px/1.4 -apple-system,system-ui,sans-serif');
+    let site = '';
+    try { site = w.location.host; } catch (e) {}
+    card.append(el('div', 'all:initial;display:block;font:600 15px -apple-system,system-ui,sans-serif;color:#111;margin-bottom:8px', (site || 'This page') + ' says'));
+    card.append(el('div', 'all:initial;display:block;white-space:pre-wrap;font:14px/1.4 -apple-system,system-ui,sans-serif;color:#111', message));
+    let input = null;
+    if (kind === 'prompt' && src) {
+      input = el('input', 'all:initial;display:block;box-sizing:border-box;width:100%;margin-top:12px;padding:6px 8px;border:1px solid #999;border-radius:6px;font:14px -apple-system,system-ui,sans-serif;color:#111;background:#fff');
+      input.value = value == null ? '' : String(value);
+    }
+    if (input) card.append(input);
+    if (kind !== 'alert' && !src) card.append(el('div', 'all:initial;display:block;margin-top:8px;font:12px -apple-system,system-ui,sans-serif;color:#666', 'Answered Cancel: the page asked without a click to repeat.'));
+    const row = el('div', 'all:initial;display:flex;justify-content:flex-end;gap:8px;margin-top:16px');
+    const button = (label, primary) => el('button', 'all:initial;cursor:pointer;padding:6px 16px;border-radius:6px;font:14px -apple-system,system-ui,sans-serif;' + (primary ? 'background:#0a66ff;color:#fff' : 'background:#e8e8e8;color:#111'), label);
+    const close = () => box.remove();
+    const ok = button(src ? 'OK' : 'Close', true);
+    ok.onclick = () => {
+      close();
+      if (!src || kind === 'alert') return;
+      const answer = { kind, value: kind === 'prompt' ? input.value : true };
+      w.__obotAnswer = answer;
+      // Answers only the question the repeat asks, even when that runs a moment later (a link to
+      // "javascript:..." runs after the click).
+      setTimeout(() => { if (w.__obotAnswer === answer) w.__obotAnswer = null; }, 1000);
+      const t = src.target;
+      if (src.type === 'submit' && t.requestSubmit) t.requestSubmit(src.submitter || undefined);
+      else if (src.type === 'click' && t.click) t.click();
+      else t.dispatchEvent(new src.constructor(src.type, src));
+    };
+    if (kind !== 'alert' && src) {
+      const cancel = button('Cancel', false);
+      cancel.onclick = close;
+      row.append(cancel);
+    }
+    row.append(ok);
+    card.append(row);
+    box.append(card);
+    box.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') close();
+      if (e.key === 'Enter' && e.target === input) ok.click();
+    });
+    (d.body || d.documentElement).append(box);
+    // Like Chrome's own pop-up: the typed answer replaces the suggested one.
+    if (input) input.select();
+    else ok.focus();
+  };
+  // The last click on the page or any of its frames, for a pop-up asked just after one (a
+  // "javascript:" link asks after the click is over).
+  let top = window;
+  try { if (window.top.document) top = window.top; } catch (e) {}
+  for (const w of wins) {
+    const d = w.document;
+    if (d.documentElement && !d.getElementById('__obot_select')) {
+      const s = d.createElement('style');
+      s.id = '__obot_select';
+      s.textContent = 'select, ::picker(select) { appearance: base-select; }';
+      d.documentElement.appendChild(s);
+    }
+    if (w.__obotDialogs) continue;
+    w.__obotDialogs = true;
+    d.addEventListener('click', (e) => { if (!e.target.closest || !e.target.closest('#__obot_dialog')) top.__obotLast = { e, at: Date.now() }; }, true);
+    const ask = (kind) => function (message, value) {
+      const a = w.__obotAnswer;
+      if (a && a.kind === kind) {
+        w.__obotAnswer = null;
+        return a.value;
+      }
+      const last = top.__obotLast;
+      const src = w.event || (last && Date.now() - last.at < 2000 ? last.e : null);
+      show(w, kind, message == null ? '' : String(message), value, src && src.target ? src : null);
+      return kind === 'confirm' ? false : kind === 'prompt' ? null : undefined;
+    };
+    w.alert = ask('alert');
+    w.confirm = ask('confirm');
+    w.prompt = ask('prompt');
+  }
 };
 
-// Gets the page in front ready for the screen: its size, and dropdowns that open on it.
+// Gets the page in front ready for the screen: its size, dropdowns and pop-ups that show on it.
 async function prepare(c) {
   await fitWindow(c);
-  await evaluate(c, `(${DROPDOWNS})()`).catch(() => {});
+  await evaluate(c, `(${PAGE_FIXES})()`).catch(() => {});
 }
 
 // Sizes the browser window so the page is exactly VIEW_W x VIEW_H. Headless Chrome keeps room for a
@@ -565,6 +668,9 @@ if (process.env.OB_REQ) (async () => {
       });
       cur = { id: page.id, c };
       await c.send('Page.enable').catch(() => {});
+      // Every page and frame that opens while you watch is fixed before its own scripts run, so a
+      // click right after it loads can't freeze it on a pop-up.
+      await c.send('Page.addScriptToEvaluateOnNewDocument', { source: `(${PAGE_FIXES})()` }).catch(() => {});
       await prepare(c);
       await c.send('Page.bringToFront').catch(() => {});
       // Emit one immediate frame so static pages render right away before the next paint.
@@ -606,8 +712,8 @@ if (process.env.OB_REQ) (async () => {
       }
       const target = (preferId && list.find((p) => p.id === preferId)) || list[0];
       await attach(target).catch(() => {});
-      // A page that just opened gets its dropdowns fixed within a second.
-      if (cur) await evaluate(cur.c, `(${DROPDOWNS})()`).catch(() => {});
+      // A page that just opened gets its dropdowns and pop-ups fixed within a second.
+      if (cur) await evaluate(cur.c, `(${PAGE_FIXES})()`).catch(() => {});
       sendMeta(list, target.id);
     };
     // One at a time: two at once could each start a screencast and leave one running.
