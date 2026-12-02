@@ -214,23 +214,36 @@ pub fn find_node() -> Option<PathBuf> {
 ///   passkey dialog it then opens is invisible but blocks every click and key on the page (Duo got
 ///   stuck on "Use Touch ID"). Without it, sites offer their other sign-in options.
 /// - `--test-type` hides the "unsupported command-line flag" bar that flag would put over the page.
-fn mac_browser_args(profile: &std::path::Path) -> Vec<String> {
-    [
+/// - `AutomationControlled` off and a normal Chrome name: headless Chrome calls itself
+///   "HeadlessChrome" and sets `navigator.webdriver`, and Google sign-in refuses both ("This
+///   browser or app may not be secure").
+fn mac_browser_args(profile: &Path, browser: &Path) -> Vec<String> {
+    let mut args: Vec<String> = vec![
         "--headless=new".to_string(),
         format!("--user-data-dir={}", profile.display()),
         "--no-first-run".into(),
         "--no-default-browser-check".into(),
         "--hide-crash-restore-bubble".into(),
         "--disable-features=Translate".into(),
-        "--disable-blink-features=WebAuth".into(),
+        "--disable-blink-features=WebAuth,AutomationControlled".into(),
         "--test-type".into(),
         "--password-store=basic".into(),
         "--use-mock-keychain".into(),
         "--remote-debugging-port=0".into(),
         format!("--window-size={WIDTH},{HEIGHT}"),
-        "about:blank".into(),
-    ]
-    .into()
+    ];
+    if let Some(major) = mac_browser_major(browser) {
+        args.push(format!("--user-agent=Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{major}.0.0.0 Safari/537.36"));
+    }
+    args.push("about:blank".into());
+    args
+}
+
+/// The browser's main version (158 for Chrome 158.0.8127.91), from its app's Info.plist.
+fn mac_browser_major(browser: &Path) -> Option<u32> {
+    let plist = std::fs::read_to_string(browser.parent()?.parent()?.join("Info.plist")).ok()?;
+    let after = plist.split("<key>CFBundleShortVersionString</key>").nth(1)?;
+    after.split("<string>").nth(1)?.split('.').next()?.trim().parse().ok()
 }
 
 fn mac_profile_dir(bot_id: &str) -> Result<PathBuf, String> {
@@ -597,7 +610,7 @@ impl Screens {
             mac_close_browser(&profile).await;
             mac_keep_logins(&profile);
             let mut cmd = Command::new(&browser);
-            cmd.args(mac_browser_args(&profile))
+            cmd.args(mac_browser_args(&profile, &browser))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -1340,7 +1353,8 @@ slow.on('drain', () => setImmediate(() => console.log(JSON.stringify({ before, a
     /// A Bot screen on a Mac: the page stays 1280x800 after a helper's connection closes (the live
     /// view used to get a squashed 1280x713 page and clicks ~90 px off), a page that asks for
     /// Touch ID doesn't freeze clicks (Duo's "Use Touch ID" did), and a dropdown's list opens in the
-    /// page so a click can pick an option (Ecotime's didn't). Needs Chrome; skipped without it.
+    /// page so a click can pick an option (Ecotime's didn't), and the browser doesn't call itself
+    /// headless or automated (Google sign-in refused it). Needs Chrome; skipped without it.
     #[test]
     fn a_bot_screen_page_is_1280x800_and_has_no_passkey_prompt() {
         use std::io::{Read, Write};
@@ -1363,7 +1377,7 @@ if (window.PublicKeyCredential) navigator.credentials.get({publicKey: {challenge
                 let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}", page.len());
             }
         });
-        let mut browser = std::process::Command::new(chrome).args(super::mac_browser_args(&profile)).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap();
+        let mut browser = std::process::Command::new(&chrome).args(super::mac_browser_args(&profile, &chrome)).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap();
         let helper = |req: Value| {
             let out = std::process::Command::new("node").arg("-e").arg(BROWSER_JS).env("HOME", &home).env("OB_BOT", "t1").env("OB_REQ", req.to_string()).output().unwrap();
             String::from_utf8_lossy(&out.stdout).to_string()
@@ -1394,11 +1408,11 @@ if (window.PublicKeyCredential) navigator.credentials.get({publicKey: {challenge
         helper(json!({"mode": "click", "x": 175, "y": 310}));
         let at = page_says("(() => { const r = document.querySelectorAll('option')[2].getBoundingClientRect(); return JSON.stringify([Math.round(r.x + r.width / 2), Math.round(r.y + r.height / 2)]); })()");
         helper(json!({"mode": "click", "x": at[0], "y": at[1]}));
-        let v = page_says("JSON.stringify({size: innerWidth + 'x' + innerHeight, passkeys: typeof PublicKeyCredential, clicks: window.n || 0, picked: document.getElementById('s').value})");
+        let v = page_says("JSON.stringify({size: innerWidth + 'x' + innerHeight, passkeys: typeof PublicKeyCredential, clicks: window.n || 0, picked: document.getElementById('s').value, headless: /Headless/.test(navigator.userAgent), robot: navigator.webdriver})");
         let _ = browser.kill();
         let _ = browser.wait();
         let _ = std::fs::remove_dir_all(&home);
-        assert_eq!(v, json!({"size": "1280x800", "passkeys": "undefined", "clicks": 1, "picked": "2"}));
+        assert_eq!(v, json!({"size": "1280x800", "passkeys": "undefined", "clicks": 1, "picked": "2", "headless": false, "robot": false}));
     }
 
     /// A Bot screen on a Mac: a site's "OK / Cancel" pop-up asked from a small toolbar frame (like
@@ -1426,7 +1440,7 @@ if (window.PublicKeyCredential) navigator.credentials.get({publicKey: {challenge
                 let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}", page.len());
             }
         });
-        let mut browser = std::process::Command::new(chrome).args(super::mac_browser_args(&profile)).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap();
+        let mut browser = std::process::Command::new(&chrome).args(super::mac_browser_args(&profile, &chrome)).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap();
         let helper = |req: Value| {
             let out = std::process::Command::new("node").arg("-e").arg(BROWSER_JS).env("HOME", &home).env("OB_BOT", "t1").env("OB_REQ", req.to_string()).output().unwrap();
             String::from_utf8_lossy(&out.stdout).to_string()
