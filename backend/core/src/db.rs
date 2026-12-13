@@ -225,6 +225,7 @@ impl Db {
                 seq INTEGER NOT NULL DEFAULT 0
             );
             CREATE INDEX IF NOT EXISTS idx_messages_bot ON messages(bot_id, created_at, seq);
+            CREATE INDEX IF NOT EXISTS idx_messages_seq ON messages(seq);
             CREATE TABLE IF NOT EXISTS usage (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 bot_id TEXT NOT NULL,
@@ -301,6 +302,25 @@ impl Db {
     fn c(&self) -> std::sync::MutexGuard<'_, Connection> {
         self.conn.lock().unwrap_or_else(|e| e.into_inner())
     }
+
+    /// Run multiple SQLite operations atomically inside one transaction.
+    pub fn tx<T>(&self, f: impl FnOnce(&rusqlite::Transaction<'_>) -> anyhow::Result<T>) -> anyhow::Result<T> {
+        let mut c = self.c();
+        let tx = c.transaction()?;
+        let out = f(&tx)?;
+        tx.commit()?;
+        Ok(out)
+    }
+
+    /// Write a consistent, checkpointed single-file SQLite snapshot using `VACUUM INTO`.
+    pub fn backup_into(&self, dest: &Path) -> anyhow::Result<()> {
+        if dest.exists() {
+            let _ = std::fs::remove_file(dest);
+        }
+        let target = dest.to_string_lossy().into_owned();
+        self.c().execute("VACUUM INTO ?1", params![target])?;
+        Ok(())
+    }
 }
 
 /// Saved Bot messages and questions keep the HTML they were shown with. When the markdown renderer
@@ -342,6 +362,14 @@ impl Db {
         Ok(v)
     }
 
+    /// Every Bot and group chat, newest first (used by export/backup).
+    pub fn list_all_bots(&self) -> anyhow::Result<Vec<Bot>> {
+        let c = self.c();
+        let mut st = c.prepare("SELECT * FROM bots ORDER BY updated_at DESC")?;
+        let v = st.query_map([], row_to_bot)?.collect::<Result<Vec<_>, _>>()?;
+        Ok(v)
+    }
+
     pub fn get_bot(&self, id: &str) -> anyhow::Result<Option<Bot>> {
         let c = self.c();
         Ok(c.query_row("SELECT * FROM bots WHERE id = ?1", [id], row_to_bot).optional()?)
@@ -364,61 +392,64 @@ impl Db {
     }
 
     pub fn delete_bot(&self, id: &str) -> anyhow::Result<()> {
-        let c = self.c();
-        c.execute("DELETE FROM messages WHERE bot_id = ?1", [id])?;
-        c.execute("DELETE FROM memories WHERE bot_id = ?1", [id])?;
-        c.execute("DELETE FROM jobs WHERE bot_id = ?1", [id])?;
-        c.execute("DELETE FROM bots WHERE id = ?1", [id])?;
-        Ok(())
+        self.tx(|tx| {
+            tx.execute("DELETE FROM messages WHERE bot_id = ?1", [id])?;
+            tx.execute("DELETE FROM memories WHERE bot_id = ?1", [id])?;
+            tx.execute("DELETE FROM jobs WHERE bot_id = ?1", [id])?;
+            tx.execute("DELETE FROM routines WHERE bot_id = ?1", [id])?;
+            tx.execute("DELETE FROM bots WHERE id = ?1", [id])?;
+            Ok(())
+        })
     }
 
     /// Hide saved secret values in chats, memories and sidebar previews saved earlier (for example before the
     /// secret was added to the Vault). Returns how many rows changed.
     pub fn redact_history(&self) -> anyhow::Result<usize> {
-        let c = self.c();
-        let mut changed = 0;
-        // Read row by row and keep only the changed ones, so a long history isn't all in memory.
-        let msgs = {
-            let mut st = c.prepare("SELECT * FROM messages")?;
-            let mut out = Vec::new();
-            for m in st.query_map([], row_to_msg)? {
-                let mut m = m?;
-                if crate::vault::redact_message(&mut m) {
-                    out.push(m);
+        self.tx(|tx| {
+            let mut changed = 0;
+            // Read row by row and keep only the changed ones, so a long history isn't all in memory.
+            let msgs = {
+                let mut st = tx.prepare("SELECT * FROM messages")?;
+                let mut out = Vec::new();
+                for m in st.query_map([], row_to_msg)? {
+                    let mut m = m?;
+                    if crate::vault::redact_message(&mut m) {
+                        out.push(m);
+                    }
+                }
+                out
+            };
+            for m in msgs {
+                tx.execute(
+                    "UPDATE messages SET text=?2, html=?3, meta=?4 WHERE id=?1",
+                    params![m.id, m.text, m.html, m.meta.to_string()],
+                )?;
+                changed += 1;
+            }
+            let mems = {
+                let mut st = tx.prepare("SELECT id, text FROM memories")?;
+                let v = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?.collect::<Result<Vec<_>, _>>()?;
+                v
+            };
+            for (id, text) in mems {
+                if let Some(t) = crate::vault::redact_str(&text) {
+                    tx.execute("UPDATE memories SET text=?2 WHERE id=?1", params![id, t])?;
+                    changed += 1;
                 }
             }
-            out
-        };
-        for m in msgs {
-            c.execute(
-                "UPDATE messages SET text=?2, html=?3, meta=?4 WHERE id=?1",
-                params![m.id, m.text, m.html, m.meta.to_string()],
-            )?;
-            changed += 1;
-        }
-        let mems = {
-            let mut st = c.prepare("SELECT id, text FROM memories")?;
-            let v = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?.collect::<Result<Vec<_>, _>>()?;
-            v
-        };
-        for (id, text) in mems {
-            if let Some(t) = crate::vault::redact_str(&text) {
-                c.execute("UPDATE memories SET text=?2 WHERE id=?1", params![id, t])?;
-                changed += 1;
+            let previews = {
+                let mut st = tx.prepare("SELECT id, last_preview FROM bots")?;
+                let v = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?.collect::<Result<Vec<_>, _>>()?;
+                v
+            };
+            for (id, text) in previews {
+                if let Some(t) = crate::vault::redact_str(&text) {
+                    tx.execute("UPDATE bots SET last_preview=?2 WHERE id=?1", params![id, t])?;
+                    changed += 1;
+                }
             }
-        }
-        let previews = {
-            let mut st = c.prepare("SELECT id, last_preview FROM bots")?;
-            let v = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?.collect::<Result<Vec<_>, _>>()?;
-            v
-        };
-        for (id, text) in previews {
-            if let Some(t) = crate::vault::redact_str(&text) {
-                c.execute("UPDATE bots SET last_preview=?2 WHERE id=?1", params![id, t])?;
-                changed += 1;
-            }
-        }
-        Ok(changed)
+            Ok(changed)
+        })
     }
 
     // ---------- messages ----------
@@ -450,9 +481,20 @@ impl Db {
     /// User messages still marked "Queued" (see runner::recover_queued).
     pub fn queued_messages(&self) -> anyhow::Result<Vec<Message>> {
         let c = self.c();
-        let mut st = c.prepare("SELECT * FROM messages WHERE role = 'user' AND meta LIKE '%\"queued\":true%'")?;
+        let mut st = c.prepare("SELECT * FROM messages WHERE role = 'user' AND json_extract(meta, '$.queued') = 1")?;
         let v = st.query_map([], row_to_msg)?.collect::<Result<Vec<_>, _>>()?;
         Ok(v)
+    }
+
+    /// The newest user message in a chat (a Bot's own, or a group's).
+    pub fn last_user_message(&self, chat_id: &str) -> anyhow::Result<Option<Message>> {
+        let c = self.c();
+        Ok(c.query_row(
+            "SELECT * FROM messages WHERE bot_id = ?1 AND role = 'user' ORDER BY created_at DESC, seq DESC LIMIT 1",
+            [chat_id],
+            row_to_msg,
+        )
+        .optional()?)
     }
 
     /// The bot's last user message and every message after it (oldest first), for "Edit and resend".
@@ -496,12 +538,13 @@ impl Db {
 
     /// Mark any approval / tool rows left "pending"/"running" (e.g. after a crash) as finished.
     pub fn close_dangling(&self) -> anyhow::Result<()> {
-        let c = self.c();
-        // Approvals still open when oBot stopped can't be answered any more.
-        c.execute("UPDATE messages SET status='expired' WHERE role='approval' AND status='pending'", [])?;
-        c.execute("UPDATE messages SET status='failed' WHERE role='tool' AND status='running'", [])?;
-        c.execute("UPDATE messages SET status='done' WHERE role='bot' AND status='streaming'", [])?;
-        Ok(())
+        self.tx(|tx| {
+            // Approvals still open when oBot stopped can't be answered any more.
+            tx.execute("UPDATE messages SET status='expired' WHERE role='approval' AND status='pending'", [])?;
+            tx.execute("UPDATE messages SET status='failed' WHERE role='tool' AND status='running'", [])?;
+            tx.execute("UPDATE messages SET status='done' WHERE role='bot' AND status='streaming'", [])?;
+            Ok(())
+        })
     }
 
     /// The user's and Bots' messages that contain every one of `parts`, newest first; only one
@@ -509,16 +552,17 @@ impl Db {
     pub fn search_messages(&self, parts: &[&str], chat: Option<&str>, limit: i64) -> anyhow::Result<Vec<Message>> {
         let c = self.c();
         let mut sql = String::from("SELECT * FROM messages WHERE role IN ('user','bot')");
-        let mut args: Vec<String> = vec![];
+        let mut args: Vec<rusqlite::types::Value> = vec![];
         if let Some(chat) = chat {
-            args.push(chat.to_string());
+            args.push(rusqlite::types::Value::Text(chat.to_string()));
             sql.push_str(&format!(" AND bot_id = ?{}", args.len()));
         }
         for p in parts {
-            args.push(format!("%{}%", p.replace('%', "\\%").replace('_', "\\_")));
+            let escaped = p.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
+            args.push(rusqlite::types::Value::Text(format!("%{escaped}%")));
             sql.push_str(&format!(" AND text LIKE ?{} ESCAPE '\\'", args.len()));
         }
-        args.push(limit.to_string());
+        args.push(rusqlite::types::Value::Integer(limit));
         sql.push_str(&format!(" ORDER BY created_at DESC LIMIT ?{}", args.len()));
         let mut st = c.prepare(&sql)?;
         let v = st.query_map(rusqlite::params_from_iter(args.iter()), row_to_msg)?.collect::<Result<Vec<_>, _>>()?;
@@ -690,18 +734,19 @@ impl Db {
 
     /// Change a memory's text and/or tier. False if there's no memory with this id.
     pub fn update_memory(&self, id: &str, text: Option<&str>, tier: Option<&str>) -> anyhow::Result<bool> {
-        let c = self.c();
-        let mut n = 0;
-        if let Some(t) = text {
-            n += c.execute("UPDATE memories SET text = ?2 WHERE id = ?1", params![id, crate::vault::redact(t)])?;
-        }
-        if let Some(t) = tier {
-            n += c.execute("UPDATE memories SET tier = ?2 WHERE id = ?1", params![id, if t == LOG { LOG } else { PROFILE }])?;
-        }
-        if text.is_none() && tier.is_none() {
-            n = c.query_row("SELECT COUNT(*) FROM memories WHERE id = ?1", [id], |r| r.get::<_, i64>(0))? as usize;
-        }
-        Ok(n > 0)
+        self.tx(|tx| {
+            let mut n = 0;
+            if let Some(t) = text {
+                n += tx.execute("UPDATE memories SET text = ?2 WHERE id = ?1", params![id, crate::vault::redact(t)])?;
+            }
+            if let Some(t) = tier {
+                n += tx.execute("UPDATE memories SET tier = ?2 WHERE id = ?1", params![id, if t == LOG { LOG } else { PROFILE }])?;
+            }
+            if text.is_none() && tier.is_none() {
+                n = tx.query_row("SELECT COUNT(*) FROM memories WHERE id = ?1", [id], |r| r.get::<_, i64>(0))? as usize;
+            }
+            Ok(n > 0)
+        })
     }
 
     /// Make a memory one Bot's own fact.
@@ -766,6 +811,21 @@ impl Db {
         Ok(())
     }
 
+    /// Upsert a routine including its playbook fields (used when importing backups).
+    pub fn upsert_routine_with_playbook(&self, r: &Routine) -> anyhow::Result<()> {
+        self.c().execute(
+            r#"INSERT INTO routines (id,bot_id,name,prompt,schedule,enabled,next_run_at,last_run_at,unread_runs,created_at,model,playbook,playbook_prompt,playbook_bot)
+               VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)
+               ON CONFLICT(id) DO UPDATE SET bot_id=?2,name=?3,prompt=?4,schedule=?5,enabled=?6,next_run_at=?7,last_run_at=?8,unread_runs=?9,model=?11,playbook=?12,playbook_prompt=?13,playbook_bot=?14"#,
+            params![
+                r.id, r.bot_id, r.name, r.prompt, r.schedule.to_string(), r.enabled as i64,
+                r.next_run_at, r.last_run_at, r.unread_runs, r.created_at, r.model,
+                r.playbook, r.playbook_prompt, r.playbook_bot
+            ],
+        )?;
+        Ok(())
+    }
+
     /// Save a routine's playbook with the instruction and Bot it was written for. Kept apart from
     /// `upsert_routine`, so an edit saved while a run writes its playbook doesn't undo either one.
     /// False when the routine is gone.
@@ -811,10 +871,11 @@ impl Db {
     }
 
     pub fn delete_routines_of_bot(&self, bot_id: &str) -> anyhow::Result<()> {
-        let c = self.c();
-        c.execute("DELETE FROM routines WHERE bot_id = ?1", [bot_id])?;
-        c.execute("DELETE FROM memories WHERE bot_id = ?1", [bot_id])?;
-        Ok(())
+        self.tx(|tx| {
+            tx.execute("DELETE FROM routines WHERE bot_id = ?1", [bot_id])?;
+            tx.execute("DELETE FROM memories WHERE bot_id = ?1", [bot_id])?;
+            Ok(())
+        })
     }
 
     /// A routine's run posted nothing, so there's no result waiting to be read.
@@ -825,5 +886,89 @@ impl Db {
     /// The user opened the bot: routine results were seen.
     pub fn mark_routines_read(&self, bot_id: &str) {
         let _ = self.c().execute("UPDATE routines SET unread_runs = 0 WHERE bot_id = ?1", [bot_id]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn mk_bot(id: &str, kind: &str) -> Bot {
+        Bot {
+            id: id.into(), name: id.into(), color: "violet".into(), shape: "ball".into(),
+            instructions: String::new(), model: String::new(), hidden: false, created_at: 10, updated_at: 20,
+            last_preview: String::new(), unread: 0, running: false, activity: Value::Null,
+            workdir: String::new(), session_id: String::new(), label: String::new(), pinned: false,
+            notifications: true, main: false, conversation_id: String::new(), kind: kind.into(), members: vec![],
+        }
+    }
+
+    fn mk_msg(id: &str, bot_id: &str, role: &str, text: &str, meta: Value, at: i64) -> Message {
+        Message { id: id.into(), bot_id: bot_id.into(), role: role.into(), text: text.into(), html: String::new(), status: "done".into(), meta, created_at: at }
+    }
+
+    #[test]
+    fn tx_rollback_delete_bot_and_vacuum_backup() {
+        let dir = std::env::temp_dir().join(format!("obot-db-test-{}", crate::util::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open(&dir.join("obot.db")).unwrap();
+
+        db.upsert_bot(&mk_bot("b1", "")).unwrap();
+        db.upsert_bot(&mk_bot("g1", "group")).unwrap();
+        assert_eq!((db.list_bots().unwrap().len(), db.list_groups().unwrap().len(), db.list_all_bots().unwrap().len()), (1, 1, 2));
+
+        let err: anyhow::Result<()> = db.tx(|tx| {
+            tx.execute("INSERT INTO kv (k, v) VALUES ('rolled_back', '1')", [])?;
+            anyhow::bail!("boom")
+        });
+        assert!(err.is_err() && db.kv_get("rolled_back").is_none());
+
+        let r = Routine {
+            id: "r1".into(), bot_id: "b1".into(), name: "Daily".into(), prompt: "Check".into(),
+            schedule: json!({"kind": "daily"}), enabled: true, created_at: 1,
+            playbook: "Step 1: run".into(), playbook_prompt: "Check".into(), playbook_bot: "b1".into(),
+            ..Default::default()
+        };
+        db.upsert_routine_with_playbook(&r).unwrap();
+        assert_eq!(db.get_routine("r1").unwrap().unwrap().playbook, "Step 1: run");
+
+        let snap = dir.join("snap.db");
+        db.backup_into(&snap).unwrap();
+        let snap_db = Db::open(&snap).unwrap();
+        assert_eq!(snap_db.list_all_bots().unwrap().len(), 2);
+        assert_eq!(snap_db.get_routine("r1").unwrap().unwrap().playbook, "Step 1: run");
+
+        db.upsert_message(&mk_msg("m1", "b1", "user", "hi", json!({}), 100)).unwrap();
+        db.add_memory(&Memory { id: "mem1".into(), bot_id: Some("b1".into()), text: "fact".into(), created_at: 1, tier: PROFILE.into() }).unwrap();
+        db.delete_bot("b1").unwrap();
+        assert!(db.get_bot("b1").unwrap().is_none() && db.get_message("m1").unwrap().is_none());
+        assert!(db.routines_for(Some("b1")).unwrap().is_empty() && db.all_memories().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn queued_search_escaping_last_user_and_seq_index() {
+        let dir = std::env::temp_dir().join(format!("obot-db-q-{}", crate::util::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open(&dir.join("obot.db")).unwrap();
+
+        let has_idx: bool = db.c().query_row("SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_messages_seq'", [], |_| Ok(true)).unwrap_or(false);
+        assert!(has_idx);
+
+        db.upsert_message(&mk_msg("u1", "b1", "user", "50%_done\\path", json!({"queued": true}), 10)).unwrap();
+        db.upsert_message(&mk_msg("u2", "b1", "user", "5000doneXpath", json!({"queued": false, "note": "\"queued\":true"}), 20)).unwrap();
+        db.upsert_message(&mk_msg("a1", "b1", "bot", "reply", json!({}), 30)).unwrap();
+
+        let q = db.queued_messages().unwrap();
+        assert_eq!(q.len(), 1);
+        assert_eq!(q[0].id, "u1");
+
+        let found = db.search_messages(&["50%_done\\path"], Some("b1"), 5).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].id, "u1");
+
+        assert_eq!(db.last_user_message("b1").unwrap().unwrap().id, "u2");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

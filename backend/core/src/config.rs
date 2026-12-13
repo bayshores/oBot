@@ -177,7 +177,19 @@ impl Config {
         crate::vault::init(path.parent().unwrap_or(Path::new(".")));
         let mut cfg = if path.exists() {
             let text = std::fs::read_to_string(path)?;
-            serde_json::from_str::<Config>(&text).unwrap_or_default()
+            match serde_json::from_str::<Config>(&text) {
+                Ok(c) => c,
+                Err(e) => {
+                    let name = path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
+                    let backup = path.with_file_name(format!("{name}.corrupt-{}", crate::util::now_ms()));
+                    let _ = crate::util::write_private_atomic(&backup, text.as_bytes());
+                    anyhow::bail!(
+                        "Couldn't read {} ({e}); backed up to {} instead of overwriting it",
+                        path.display(),
+                        backup.display()
+                    );
+                }
+            }
         } else {
             Config::default()
         };
@@ -197,19 +209,45 @@ impl Config {
     }
 
     pub fn save(&self, path: &Path) -> anyhow::Result<()> {
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-        }
-        std::fs::rename(&tmp, path)?;
+        crate::vault::init(path.parent().unwrap_or(Path::new(".")));
+        let bytes = serde_json::to_vec_pretty(self)?;
+        crate::util::write_private_atomic(path, &bytes)?;
         crate::vault::remember_values(self);
         Ok(())
+    }
+
+    /// Every secret string held in this config, across all credential classes, for redaction.
+    pub fn secret_values(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for s in &self.vault {
+            out.push(s.value.clone());
+        }
+        for l in &self.logins {
+            out.push(l.password.clone());
+        }
+        out.push(self.api_key.clone());
+        out.push(self.token.clone());
+        out.push(self.connection.token.clone());
+        for a in &self.accounts {
+            out.push(a.refresh_token.clone());
+        }
+        if let Some(g) = &self.github {
+            out.push(g.token.clone());
+        }
+        out.push(self.push.vapid.clone());
+        out.push(self.oauth.google_client_secret.clone());
+        for srv in &self.mcp_servers {
+            for key in ["headers", "env"] {
+                if let Some(obj) = srv.get(key).and_then(Value::as_object) {
+                    for val in obj.values() {
+                        if let Some(s) = val.as_str() {
+                            out.push(s.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// The `Settings` object the UI sees (secrets are masked).
@@ -273,6 +311,16 @@ fn mask_mcp(v: &Value) -> Value {
     v
 }
 
+/// Remove secret `headers` and `env` values from an MCP server entry (for secret-free exports).
+pub(crate) fn strip_mcp_secrets(v: &Value) -> Value {
+    let mut v = v.clone();
+    if let Some(obj) = v.as_object_mut() {
+        obj.remove("headers");
+        obj.remove("env");
+    }
+    v
+}
+
 /// Where oBot keeps its files.
 /// macOS: ~/Library/Application Support/oBot · Windows: %APPDATA%\oBot · Linux: ~/.local/share/oBot
 pub fn default_data_dir() -> PathBuf {
@@ -299,6 +347,65 @@ mod tests {
         std::fs::write(&path, r#"{"allow_rules": ["Bash(ls)", "Bash(cat <<EOF\nx\nEOF)"]}"#).unwrap();
         let cfg = Config::load_or_create(&path).unwrap();
         assert_eq!(cfg.allow_rules, vec!["Bash(ls)".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_config_refuses_overwrite_and_backs_up() {
+        let dir = std::env::temp_dir().join(format!("obot-corrupt-{}", crate::util::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        let raw = r#"{"token": "keep-me", "vault": [{"name": "API_KEY""#;
+        std::fs::write(&path, raw).unwrap();
+
+        let err = Config::load_or_create(&path).unwrap_err();
+        assert!(err.to_string().contains("backed up"), "{err}");
+        // Original corrupt file must never be overwritten with defaults!
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
+        let backups: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("config.json.corrupt-"))
+            .collect();
+        assert_eq!(backups.len(), 1);
+        assert_eq!(std::fs::read_to_string(backups[0].path()).unwrap(), raw);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn concurrent_update_config_is_serialized_and_transactional() {
+        let dir = std::env::temp_dir().join(format!("obot-conc-cfg-{}", crate::util::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let st = crate::state::test_state(&dir);
+
+        let mut tasks = tokio::task::JoinSet::new();
+        for i in 0..12 {
+            let st = st.clone();
+            tasks.spawn(async move {
+                st.update_config(|cfg| {
+                    cfg.allow_rules.push(format!("Bash(cmd-{i})"));
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            });
+        }
+        while let Some(res) = tasks.join_next().await {
+            res.unwrap();
+        }
+        assert_eq!(st.config.read().await.allow_rules.len(), 12);
+
+        // A failing update must leave both memory and disk untouched.
+        let err: anyhow::Result<()> = st
+            .update_config(|cfg| {
+                cfg.allow_rules.push("Bash(should-not-stick)".into());
+                anyhow::bail!("validation failed")
+            })
+            .await;
+        assert!(err.is_err());
+        assert_eq!(st.config.read().await.allow_rules.len(), 12);
+        let on_disk: Config = serde_json::from_str(&std::fs::read_to_string(&st.config_path).unwrap()).unwrap();
+        assert_eq!(on_disk.allow_rules.len(), 12);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

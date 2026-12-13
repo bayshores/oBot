@@ -13,8 +13,9 @@
 //! If the key can't be read, saved values stay encrypted ("locked") instead of being lost, Bots
 //! don't get them, and Settings › Vault asks for them again.
 
-use std::path::Path;
-use std::sync::{OnceLock, RwLock};
+use std::cell::Cell;
+use std::path::{Path, PathBuf};
+use std::sync::RwLock;
 
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Key, Nonce};
@@ -28,43 +29,118 @@ const SEALED: &str = "obenc1:";
 /// Values shorter than this are not hidden in chats (too likely to match ordinary words).
 const MIN_REDACT: usize = 6;
 
-struct VaultKey {
+#[derive(Default)]
+struct VaultKeyStore {
     key: Option<[u8; 32]>,
     /// Shown in Settings › Vault, e.g. "Encrypted with Windows DPAPI".
     label: String,
+    dir: Option<PathBuf>,
 }
 
-static KEY: OnceLock<VaultKey> = OnceLock::new();
+impl VaultKeyStore {
+    fn load_into(&mut self, data_dir: &Path) {
+        if self.key.is_some() {
+            return;
+        }
+        self.dir = Some(data_dir.to_path_buf());
+        match load_or_create_key(data_dir) {
+            Ok((key, label)) => match self_test(&key) {
+                Ok(()) => {
+                    tracing::info!("vault: {label}");
+                    self.key = Some(key);
+                    self.label = label;
+                }
+                Err(e) => {
+                    let msg = format!("Not encrypted: the encryption self-test failed ({e})");
+                    tracing::warn!("vault: {msg}");
+                    self.label = msg;
+                }
+            },
+            Err(e) => {
+                let msg = format!("Not encrypted: {e}");
+                tracing::warn!("vault: {msg}");
+                self.label = msg;
+            }
+        }
+    }
+
+    fn key(&mut self) -> Option<[u8; 32]> {
+        if let Some(k) = self.key {
+            return Some(k);
+        }
+        if let Some(dir) = self.dir.clone() {
+            self.load_into(&dir);
+        }
+        self.key
+    }
+}
+
+static KEY: RwLock<VaultKeyStore> = RwLock::new(VaultKeyStore { key: None, label: String::new(), dir: None });
 /// Every saved value, longest first, so it can be hidden in chats.
 static KNOWN: RwLock<Vec<String>> = RwLock::new(Vec::new());
 
+std::thread_local! {
+    /// When true, `vault::sealed` passes values through unencrypted (used for portable backups).
+    static PLAIN_SERDE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Run `f` with `vault::sealed` passing values through unencrypted (for portable backup export/import).
+pub fn with_plain_serde<T>(f: impl FnOnce() -> T) -> T {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            PLAIN_SERDE.with(|c| c.set(self.0));
+        }
+    }
+    let prev = PLAIN_SERDE.with(|c| c.replace(true));
+    let _reset = Reset(prev);
+    f()
+}
+
+fn is_plain_serde() -> bool {
+    PLAIN_SERDE.with(Cell::get)
+}
+
 // ------------------------------------------------------------------ the key
 
-/// Load (or create) this data folder's key. Call before reading config.json; later calls do nothing.
+/// Load (or create) this data folder's key. Retries on later calls if an earlier attempt failed.
 pub fn init(data_dir: &Path) {
-    KEY.get_or_init(|| {
-        let vk = match load_or_create_key(data_dir) {
-            Ok((key, label)) => match self_test(&key) {
-                Ok(()) => VaultKey { key: Some(key), label },
-                Err(e) => VaultKey { key: None, label: format!("Not encrypted: the encryption self-test failed ({e})") },
-            },
-            Err(e) => VaultKey { key: None, label: format!("Not encrypted: {e}") },
-        };
-        match vk.key {
-            Some(_) => tracing::info!("vault: {}", vk.label),
-            None => tracing::warn!("vault: {}", vk.label),
-        }
-        vk
-    });
+    if KEY.read().ok().is_some_and(|s| s.key.is_some()) {
+        return;
+    }
+    let mut store = KEY.write().unwrap_or_else(|e| e.into_inner());
+    store.load_into(data_dir);
+}
+
+#[cfg(test)]
+pub fn init_test_key(data_dir: &Path) {
+    if KEY.read().ok().is_some_and(|s| s.key.is_some()) {
+        return;
+    }
+    let mut store = KEY.write().unwrap_or_else(|e| e.into_inner());
+    if store.key.is_some() {
+        return;
+    }
+    let key: [u8; 32] = rand::random();
+    let line = format!("file:{}", B64.encode(key));
+    let _ = crate::util::write_private_new(&data_dir.join("vault.key"), line.as_bytes());
+    store.load_into(data_dir);
 }
 
 /// How saved values are protected, in plain words.
 pub fn protection() -> String {
-    KEY.get().map(|k| k.label.clone()).unwrap_or_else(|| "Not encrypted".into())
+    let label = KEY.read().ok().map(|k| k.label.clone()).unwrap_or_default();
+    if label.is_empty() { "Not encrypted".into() } else { label }
 }
 
-fn key() -> Option<&'static [u8; 32]> {
-    KEY.get().and_then(|k| k.key.as_ref())
+fn current_key() -> Option<[u8; 32]> {
+    if let Ok(r) = KEY.read() {
+        if let Some(k) = r.key {
+            return Some(k);
+        }
+        r.dir.as_ref()?;
+    }
+    KEY.write().ok().and_then(|mut w| w.key())
 }
 
 fn self_test(key: &[u8; 32]) -> anyhow::Result<()> {
@@ -82,16 +158,8 @@ fn load_or_create_key(dir: &Path) -> anyhow::Result<([u8; 32], String)> {
     if !path.exists() {
         let key: [u8; 32] = rand::random();
         let line = store_key(&key)?;
-        // create_new: if another oBot process made a key at the same moment, use that one.
-        match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(mut f) => {
-                use std::io::Write;
-                f.write_all(line.as_bytes())?;
-                restrict(&path);
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(e.into()),
-        }
+        // Private create_new: if another oBot process made a key at the same moment, use that one.
+        let _ = crate::util::write_private_new(&path, line.as_bytes())?;
     }
     let line = std::fs::read_to_string(&path)?;
     read_key(line.trim()).map_err(|e| anyhow::anyhow!("couldn't unlock the Vault key in {} ({e})", path.display()))
@@ -106,7 +174,7 @@ fn store_key(key: &[u8; 32]) -> anyhow::Result<String> {
             Err(e) => tracing::warn!("vault: DPAPI unavailable ({e}); keeping the key in a private file"),
         }
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", not(test)))]
     {
         let item = format!("vault-key-{}", crate::util::random_token(12));
         match keychain::store(&item, key) {
@@ -133,14 +201,6 @@ fn read_key(line: &str) -> anyhow::Result<([u8; 32], String)> {
         return Ok((to_key(keychain::load(item)?)?, "Encrypted. The key is in your macOS Keychain".into()));
     }
     anyhow::bail!("unknown key type")
-}
-
-fn restrict(_path: &Path) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(_path, std::fs::Permissions::from_mode(0o600));
-    }
 }
 
 #[cfg(windows)]
@@ -206,17 +266,37 @@ mod dpapi {
 mod keychain {
     //! Uses Apple's `security` tool, so the Keychain item belongs to that tool and stays readable
     //! after oBot is rebuilt or updated (no "allow access" pop-ups).
-    use std::process::Command;
+    use std::io::Write;
+    use std::process::{Command, Stdio};
 
     // The Keychain item keeps the app's old name (openbot), so the saved key is still found.
     const SERVICE: &str = "openbot";
 
+    /// Build the interactive `security -i` command line (kept out of argv so `ps` never sees the key).
+    pub(super) fn store_command(item: &str, key: &[u8; 32]) -> anyhow::Result<String> {
+        anyhow::ensure!(
+            !item.is_empty() && item.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+            "invalid keychain item name"
+        );
+        let hex = crate::util::hex_encode(key);
+        Ok(format!("add-generic-password -U -s {SERVICE} -a {item} -l \"oBot Vault key\" -w {hex}\n"))
+    }
+
+    #[cfg_attr(test, allow(dead_code))]
     pub fn store(item: &str, key: &[u8; 32]) -> anyhow::Result<()> {
-        let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
-        let out = Command::new("/usr/bin/security")
-            .args(["add-generic-password", "-s", SERVICE, "-a", item, "-l", "oBot Vault key", "-w", &hex])
-            .output()?;
-        anyhow::ensure!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr).trim());
+        let cmd = store_command(item, key)?;
+        let mut child = Command::new("/usr/bin/security")
+            .arg("-i")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(cmd.as_bytes())?;
+        }
+        let out = child.wait_with_output()?;
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        anyhow::ensure!(out.status.success() && stderr.is_empty(), "{stderr}");
         Ok(())
     }
 
@@ -259,15 +339,20 @@ pub fn is_locked(value: &str) -> bool {
     value.starts_with(SEALED)
 }
 
-/// The value as written to config.json (encrypted when a key is available).
-pub fn seal(value: &str) -> String {
+fn seal_with_key(k: Option<&[u8; 32]>, value: &str) -> anyhow::Result<String> {
     if value.is_empty() || is_locked(value) {
-        return value.to_string();
+        return Ok(value.to_string());
     }
-    match key() {
-        Some(k) => encrypt(k, value).unwrap_or_else(|_| value.to_string()),
-        None => value.to_string(),
-    }
+    let Some(k) = k else {
+        anyhow::bail!("Vault encryption key is unavailable; refusing to save secret as plain text");
+    };
+    encrypt(k, value)
+}
+
+/// The value as written to config.json (always encrypted; refuses to downgrade to plaintext).
+pub fn seal(value: &str) -> anyhow::Result<String> {
+    let k = current_key();
+    seal_with_key(k.as_ref(), value)
 }
 
 /// The value read from config.json. Plain text (older files) is returned as is; a value the key
@@ -276,7 +361,7 @@ pub fn open(stored: &str) -> String {
     if !is_locked(stored) {
         return stored.to_string();
     }
-    key().and_then(|k| decrypt(k, stored)).unwrap_or_else(|| stored.to_string())
+    current_key().and_then(|k| decrypt(&k, stored)).unwrap_or_else(|| stored.to_string())
 }
 
 /// `#[serde(with = "crate::vault::sealed")]` for fields that hold a secret value.
@@ -284,10 +369,18 @@ pub mod sealed {
     use serde::{Deserialize, Deserializer, Serializer};
 
     pub fn serialize<S: Serializer>(v: &str, s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_str(&super::seal(v))
+        if super::is_plain_serde() {
+            return s.serialize_str(v);
+        }
+        let sealed = super::seal(v).map_err(serde::ser::Error::custom)?;
+        s.serialize_str(&sealed)
     }
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
-        Ok(super::open(&String::deserialize(d)?))
+        let raw = String::deserialize(d)?;
+        if super::is_plain_serde() {
+            return Ok(raw);
+        }
+        Ok(super::open(&raw))
     }
 }
 
@@ -332,7 +425,7 @@ pub fn name_problem(name: &str) -> Option<String> {
 
 /// May this Bot use this secret? `bots: None` means every Bot.
 pub fn allowed(s: &Secret, bot_id: &str) -> bool {
-    s.bots.as_ref().map_or(true, |ids| ids.iter().any(|i| i == bot_id))
+    crate::util::bot_allowed(&s.bots, bot_id)
 }
 
 /// The secrets a Bot gets on its runs: allowed for it, unlocked, and with a usable name.
@@ -358,13 +451,9 @@ pub fn remember_values(cfg: &Config) {
             }
         }
     };
-    for s in &cfg.vault {
-        add(&s.value);
+    for v in cfg.secret_values() {
+        add(&v);
     }
-    for l in &cfg.logins {
-        add(&l.password);
-    }
-    add(&cfg.api_key);
     vals.sort_by(|a, b| b.len().cmp(&a.len()));
     vals.dedup();
     if let Ok(mut k) = KNOWN.write() {
@@ -478,5 +567,77 @@ mod tests {
         let names = |id: &str| for_bot(&cfg, id).iter().map(|s| s.name.clone()).collect::<Vec<_>>();
         assert_eq!(names("a"), ["ALL", "ONLY_A"]);
         assert_eq!(names("b"), ["ALL"]);
+    }
+
+    #[test]
+    fn remember_values_redacts_every_secret_class() {
+        let mut cfg = Config::default();
+        cfg.token = "owner-tok-123456".into();
+        cfg.api_key = "sk-ant-secret-123456".into();
+        cfg.connection.token = "conn-tok-123456".into();
+        cfg.vault.push(Secret { name: "V".into(), value: "vault-val-123456".into(), ..Default::default() });
+        cfg.logins.push(crate::logins::Login { password: "login-pw-123456".into(), ..Default::default() });
+        cfg.accounts.push(crate::accounts::Account { refresh_token: "acct-ref-123456".into(), ..Default::default() });
+        cfg.github = Some(crate::github::Connection { token: "gho_token_123456".into(), ..Default::default() });
+        cfg.push.vapid = "vapid-key-123456".into();
+        cfg.oauth.google_client_secret = "gclient-sec-123456".into();
+        cfg.mcp_servers.push(serde_json::json!({
+            "name": "srv",
+            "headers": {"Authorization": "Bearer mcp-hdr-123456"},
+            "env": {"TOKEN": "mcp-env-123456"}
+        }));
+
+        remember_values(&cfg);
+        for secret in [
+            "owner-tok-123456",
+            "sk-ant-secret-123456",
+            "conn-tok-123456",
+            "vault-val-123456",
+            "login-pw-123456",
+            "acct-ref-123456",
+            "gho_token_123456",
+            "vapid-key-123456",
+            "gclient-sec-123456",
+            "Bearer mcp-hdr-123456",
+            "mcp-env-123456",
+        ] {
+            assert_eq!(redact(&format!("leak={secret}!")), "leak=••••!", "{secret} must be redacted");
+        }
+        remember_values(&Config::default());
+    }
+
+    #[test]
+    fn seal_refuses_plaintext_downgrade_and_store_retries() {
+        // Without a key, plaintext sealing MUST fail rather than silently downgrade.
+        assert!(seal_with_key(None, "top-secret-password").is_err());
+        // Empty and already-locked values remain safe pass-throughs.
+        assert_eq!(seal_with_key(None, "").unwrap(), "");
+        assert_eq!(seal_with_key(None, "obenc1:already").unwrap(), "obenc1:already");
+        // With a key, sealing encrypts cleanly.
+        let k: [u8; 32] = rand::random();
+        let sealed = seal_with_key(Some(&k), "top-secret-password").unwrap();
+        assert!(is_locked(&sealed));
+        assert_eq!(decrypt(&k, &sealed).as_deref(), Some("top-secret-password"));
+
+        // Retryable VaultKeyStore recovers when vault.key becomes readable later.
+        let dir = std::env::temp_dir().join(format!("obot-vault-retry-{}", crate::util::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let key_path = dir.join("vault.key");
+        std::fs::write(&key_path, "unknown:corrupt").unwrap();
+        let mut store = VaultKeyStore::default();
+        store.load_into(&dir);
+        assert!(store.key.is_none());
+        // Now fix vault.key and retry -> must succeed instead of staying stuck!
+        let valid_line = format!("file:{}", B64.encode(k));
+        std::fs::write(&key_path, valid_line).unwrap();
+        assert_eq!(store.key(), Some(k));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        #[cfg(target_os = "macos")]
+        {
+            let cmd = keychain::store_command("vault-key-abc123", &k).unwrap();
+            assert!(cmd.starts_with("add-generic-password -U -s openbot -a vault-key-abc123 "));
+            assert!(keychain::store_command("bad item\nquit", &k).is_err());
+        }
     }
 }

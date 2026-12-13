@@ -126,7 +126,7 @@ fn short_url(url: &str) -> String {
     let s = s.strip_suffix('/').unwrap_or(s);
     const MAX: usize = 48;
     if s.chars().count() > MAX {
-        format!("{}…", s.chars().take(MAX - 1).collect::<String>())
+        crate::util::truncate_chars(s, MAX - 1)
     } else {
         s.to_string()
     }

@@ -14,8 +14,7 @@
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::path::Path;
-
-use sha2::{Digest, Sha256};
+use std::sync::OnceLock;
 
 /// At most this many different pictures in one page.
 const MAX_PICTURES: usize = 40;
@@ -24,9 +23,24 @@ fn ui_text(name: &str) -> String {
     crate::api::ui_file(name).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default()
 }
 
-/// The built-in icons: name -> the inside of a 24 x 24 SVG.
-fn icons() -> BTreeMap<String, String> {
-    serde_json::from_str(&ui_text("vendor/lucide/icons.json")).unwrap_or_default()
+struct IconCache {
+    map: BTreeMap<String, String>,
+    script_json: String,
+}
+
+fn load_icons() -> IconCache {
+    let map: BTreeMap<String, String> = serde_json::from_str(&ui_text("vendor/lucide/icons.json")).unwrap_or_default();
+    let script_json = serde_json::to_string(&map).unwrap_or_else(|_| "{}".into()).replace("</", "<\\/");
+    IconCache { map, script_json }
+}
+
+/// Access the built-in icon table (cached in `OnceLock` when `OBOT_UI_DIR` is unset).
+fn with_icons<T>(f: impl FnOnce(&IconCache) -> T) -> T {
+    if std::env::var_os("OBOT_UI_DIR").is_some() {
+        return f(&load_icons());
+    }
+    static CACHE: OnceLock<IconCache> = OnceLock::new();
+    f(CACHE.get_or_init(load_icons))
 }
 
 /// What the show_page tool tells a Bot (its description). Claude Code hands a Bot an oBot tool's
@@ -65,7 +79,7 @@ pub fn guide() -> String {
          Other diagrams and charts: inline SVG, stroke-width 1.5, stroke and fill from var(--text), var(--text-2), \
          var(--text-3), var(--line), var(--surface), series colors var(--c1) to var(--c5), labels as <text>. Add a \
          <style> only for layout these don't cover. Scripts run sandboxed, with no access to the user's data.",
-        icons = icons().keys().cloned().collect::<Vec<_>>().join(", ")
+        icons = with_icons(|c| c.map.keys().cloned().collect::<Vec<_>>().join(", "))
     )
 }
 
@@ -133,14 +147,20 @@ pub fn check(title: &str, html: &str, written: bool, emoji_ok: bool) -> Result<(
             ));
         }
     }
-    let known = icons();
-    let unknown: Vec<String> = icons_used(html).into_iter().filter(|n| !known.contains_key(n)).collect();
-    if !unknown.is_empty() {
-        return Err(format!(
-            "Not shown: there is no icon named {}. Use one of these names, or no icon: {}.",
-            unknown.join(", "),
-            known.keys().cloned().collect::<Vec<_>>().join(", ")
-        ));
+    let unknown_err = with_icons(|c| {
+        let unknown: Vec<String> = icons_used(html).into_iter().filter(|n| !c.map.contains_key(n)).collect();
+        if unknown.is_empty() {
+            None
+        } else {
+            Some(format!(
+                "Not shown: there is no icon named {}. Use one of these names, or no icon: {}.",
+                unknown.join(", "),
+                c.map.keys().cloned().collect::<Vec<_>>().join(", ")
+            ))
+        }
+    });
+    if let Some(err) = unknown_err {
+        return Err(err);
     }
     Ok(())
 }
@@ -245,7 +265,7 @@ pub async fn save_pictures(pages_dir: &Path, id: &str, base: &Path, html: &str) 
         jobs.spawn(async move {
             let saved = async {
                 let (bytes, ext) = crate::media::load(&base, &src).await?;
-                let name = format!("{}.{ext}", &crate::media::hex(&Sha256::digest(src.as_bytes()))[..16]);
+                let name = format!("{}.{ext}", &crate::util::sha256_hex(src.as_bytes())[..16]);
                 std::fs::write(dir.join(&name), bytes).map_err(|e| e.to_string())?;
                 Ok::<String, String>(name)
             }
@@ -304,7 +324,7 @@ pub fn wrap(html: &str) -> String {
         out.push_str("}</style>");
     }
     out.push_str("\n<script>window.OBOT_ICONS=");
-    out.push_str(&serde_json::to_string(&icons()).unwrap_or_else(|_| "{}".into()).replace("</", "<\\/"));
+    with_icons(|c| out.push_str(&c.script_json));
     out.push_str(";\n");
     out.push_str(&ui_text("page.js"));
     out.push_str("</script>\n");
@@ -360,7 +380,7 @@ mod tests {
         std::fs::write(work.join("shots/one.png"), b"\x89PNG fake").unwrap();
         let html = "<img class=\"thumb\" src=\"shots/one.png\"><p>Hi</p><img src='shots/one.png'><img src=\"data:image/png;base64,AAAA\">";
         let out = save_pictures(&pages, "abc", &work, html).await.unwrap();
-        let name = format!("{}.png", &crate::media::hex(&Sha256::digest(b"shots/one.png"))[..16]);
+        let name = format!("{}.png", &crate::util::sha256_hex(b"shots/one.png")[..16]);
         assert_eq!(out, format!("<img class=\"thumb\" src=\"/pages/abc/{name}\"><p>Hi</p><img src='/pages/abc/{name}'><img src=\"data:image/png;base64,AAAA\">"));
         assert_eq!(std::fs::read(pages.join("abc").join(&name)).unwrap(), b"\x89PNG fake");
         // A picture that can't be loaded stops the page, and nothing half-saved is left behind.
@@ -380,9 +400,11 @@ mod tests {
     #[test]
     fn the_guide_names_every_icon() {
         let g = guide();
-        assert!(icons().len() > 50);
-        for name in icons().keys() {
-            assert!(g.contains(name.as_str()), "{name}");
-        }
+        with_icons(|c| {
+            assert!(c.map.len() > 50);
+            for name in c.map.keys() {
+                assert!(g.contains(name.as_str()), "{name}");
+            }
+        });
     }
 }
