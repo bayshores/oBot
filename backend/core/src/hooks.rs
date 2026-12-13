@@ -181,13 +181,15 @@ fn stop_check(t: &Turn) -> Option<String> {
     })
 }
 
-/// The user's own words in a message, without the notes oBot put above them: one-line ones like
-/// "[oBot: It's Friday 2026-11-06 20:01 now.]", and the changed-instructions and routine-posts notes,
-/// which run over several lines and end with a line that is just "]". (Chats from before the rename
-/// use "[openbot".)
-fn own_words(mut t: &str) -> &str {
+/// The user's own words in a message, without the notes oBot put above them: `<obot_note>...</obot_note>`
+/// blocks, plus legacy `[oBot...]` / `[openbot...]` lines from older chats.
+pub(crate) fn own_words(mut t: &str) -> &str {
     loop {
         t = t.trim_start();
+        if let Some(rest) = t.strip_prefix("<obot_note>") {
+            t = rest.split_once("</obot_note>").map(|x| x.1).unwrap_or("");
+            continue;
+        }
         let Some(note) = t.strip_prefix("[oBot").or_else(|| t.strip_prefix("[openbot")) else { return t };
         let long = note.starts_with(": Your setup changed") || note.starts_with(": Routines posted");
         let end = if long { "\n]\n" } else { "\n" };
@@ -204,11 +206,11 @@ fn precompact_fact(transcript: &str) -> Option<String> {
         .map(|t| {
             // oBot's own wake-ups and routines are tagged; keep only a short label for them.
             // (Chats from before the rename use "<openbot".)
-            let t = t.trim();
-            if t.starts_with("<obot") || t.starts_with("<openbot") {
-                crate::util::truncate_chars(t.lines().next().unwrap_or(""), 80)
+            let body = own_words(t.trim());
+            if body.starts_with("<obot") || body.starts_with("<openbot") {
+                crate::util::truncate_chars(body.lines().next().unwrap_or(""), 80)
             } else {
-                crate::util::truncate_chars(&own_words(t).replace('\n', " "), 160)
+                crate::util::truncate_chars(&body.replace('\n', " "), 160)
             }
         })
         .filter(|t| !t.trim().is_empty())
@@ -236,7 +238,7 @@ fn save_memory(mcp_config: &PathBuf, fact: &str) {
     ) else {
         return;
     };
-    let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(10)).build();
+    let agent = crate::util::http_agent_with_timeout(Duration::from_secs(5), Duration::from_secs(10));
     let _ = agent
         .post(&format!("{url}/api/internal/tool"))
         .set("Authorization", &format!("Bearer {token}"))
@@ -304,6 +306,9 @@ mod tests {
     fn precompact_keeps_latest_requests() {
         let f = precompact_fact(&transcript("x", &[])).unwrap();
         assert!(f.contains("old request | track my package"), "{f}");
+        let noted = line(json!({"type": "user", "message": {"content": "<obot_note>It's Friday now.</obot_note>\nbook flights"}}));
+        let f2 = precompact_fact(&noted).unwrap();
+        assert!(f2.contains("book flights") && !f2.contains("<obot_note>"), "{f2}");
     }
 
     #[test]
@@ -332,6 +337,17 @@ mod tests {
     #[test]
     fn notes_above_a_message_are_not_the_request() {
         assert_eq!(own_words("plain"), "plain");
+        // Structured <obot_note> blocks (single-line, multi-line, stacked).
+        assert_eq!(own_words("<obot_note>It's Friday 2026-11-06 20:01 now.</obot_note>\nbuy socks"), "buy socks");
+        assert_eq!(
+            own_words(
+                "<obot_note>It's Friday now.</obot_note>\n<obot_note>Your setup changed:\n- [m1|user] Likes teal\n</obot_note>\n\
+                 <obot_note>Routines posted:\nLine 1\nLine 2</obot_note>\nbuy socks\nin blue"
+            ),
+            "buy socks\nin blue"
+        );
+        assert_eq!(own_words("<obot_note>Only a note</obot_note>"), "");
+        // Legacy [oBot ...] / [openbot ...] notes from older transcripts still strip cleanly.
         assert_eq!(own_words("[oBot: It's Friday 2026-11-06 20:01 now.]\nbuy socks"), "buy socks");
         let noted = "[oBot: It's Friday 2026-11-06 20:01 now.]\n[oBot: Your setup changed since this conversation \
                      started. These lines are now part of your instructions:\n- [m1|user] Likes teal\nThese lines no \

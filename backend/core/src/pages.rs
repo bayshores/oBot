@@ -19,8 +19,21 @@ use std::sync::OnceLock;
 /// At most this many different pictures in one page.
 const MAX_PICTURES: usize = 40;
 
+mod ui_assets {
+    include!(concat!(env!("OUT_DIR"), "/ui_assets.rs"));
+}
+
+/// One file of the web interface (`frontend/ui`): from `OBOT_UI_DIR` when set (handy while editing
+/// the UI), else the embedded copy built into the binary.
+pub(crate) fn ui_file(name: &str) -> Option<Vec<u8>> {
+    std::env::var("OBOT_UI_DIR")
+        .ok()
+        .and_then(|dir| std::fs::read(Path::new(&dir).join(name)).ok())
+        .or_else(|| ui_assets::UI_FILES.iter().find(|(n, _)| *n == name).map(|(_, b)| b.to_vec()))
+}
+
 fn ui_text(name: &str) -> String {
-    crate::api::ui_file(name).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default()
+    ui_file(name).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default()
 }
 
 struct IconCache {
@@ -305,6 +318,57 @@ pub async fn save_pictures(pages_dir: &Path, id: &str, base: &Path, html: &str) 
     }
     out.push_str(&html[at..]);
     Ok(out)
+}
+
+/// MCP tool schema owned by the pages module.
+pub fn tool_definition() -> serde_json::Value {
+    serde_json::json!({
+        "name": "show_page",
+        "description": guide(),
+        "inputSchema": {"type": "object", "properties": {
+            "title": {"type": "string"},
+            "html": {"type": "string"},
+            "path": {"type": "string"},
+            "emoji_ok": {"type": "boolean", "description": "Only when the user asked for emoji on this page"}
+        }, "required": ["title"]}
+    })
+}
+
+/// Handle the `show_page` MCP tool call and return `(page_id, title)` for posting in chat.
+pub(crate) async fn handle_show_page(
+    state: &crate::state::Shared,
+    workdir: &Path,
+    args: &serde_json::Value,
+) -> Result<(String, String), String> {
+    let title = crate::util::json_str(args, "title");
+    let written = args.get("html").and_then(serde_json::Value::as_str).filter(|h| !h.trim().is_empty());
+    let mut pictures_from = workdir.to_path_buf();
+    let html = if let Some(h) = written {
+        h.to_string()
+    } else {
+        let p = crate::util::json_str(args, "path");
+        if p.is_empty() {
+            return Err("show_page needs html or a path".into());
+        }
+        let mut src = crate::util::from_wsl_path(p);
+        if src.is_relative() {
+            src = workdir.join(src);
+        }
+        if let Some(folder) = src.parent() {
+            pictures_from = folder.to_path_buf();
+        }
+        std::fs::read_to_string(&src).map_err(|e| format!("Couldn't read {}: {e}", src.display()))?
+    };
+    if html.len() > 2_000_000 {
+        return Err("That page is too big (2 MB max)".into());
+    }
+    check(title, &html, written.is_some(), args.get("emoji_ok").and_then(serde_json::Value::as_bool).unwrap_or(false))?;
+    let id = crate::util::new_id();
+    let dir = state.data_dir.join("pages");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let html = save_pictures(&dir, &id, &pictures_from, &html).await?;
+    std::fs::write(dir.join(format!("{id}.html")), html).map_err(|e| e.to_string())?;
+    Ok((id, title.to_string()))
 }
 
 /// A saved page, ready to send to the chat. Content gets oBot's look underneath its own styles; every

@@ -1,20 +1,17 @@
 //! Group chats: the user and up to 6 of their Bots in one chat.
 //!
 //! A group is stored like a Bot (`kind = "group"`, with `members`), so it has its own chat, preview
-//! and unread count. When the user writes, a fast model picks who answers (usually one Bot, see
-//! [`pick`]); the Bots they @name answer instead when they name some. A Bot reads what was said
-//! since its last turn there and answers, or replies PASS to stay quiet. When every Bot picked for
-//! a message passes, another member gets it and the last one left has to answer (see [`hand_over`]),
-//! so a message never goes unanswered. A Bot can bring in another member with @Name; those
-//! follow-up turns are capped so Bots can't keep talking to each other.
-//!
-//! Each Bot keeps a separate Claude Code conversation for each group, and works in its own folder
-//! with its own tools. While it takes a group turn, everything it posts goes to the group
-//! (`AppState::group_turns`).
+//! and unread count. Per-group turn coordination (`picked`, `passed`, `pass_now`, `bot_turns`,
+//! `generation`) lives in an in-memory `Mutex<HashMap<_, GroupTurn>>` so concurrent PASS replies
+//! are atomic and stale `pick()` tasks cancel cleanly when a newer user message arrives.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, LazyLock};
 
 use serde_json::{json, Value};
 
 use crate::db::{Bot, Message};
+use crate::persona::obot_note;
 use crate::state::Shared;
 use crate::util::{join_names, new_id, now_ms, truncate_chars};
 
@@ -23,34 +20,90 @@ pub const MAX_MEMBERS: usize = 6;
 const MAX_BOT_TURNS: i64 = 6;
 const MAX_NAME: usize = 72;
 
+#[derive(Default, Clone)]
+struct GroupTurn {
+    generation: u64,
+    picked: Vec<String>,
+    passed: Vec<String>,
+    pass_now: HashSet<String>,
+    bot_turns: i64,
+}
+
+static TURNS: LazyLock<std::sync::Mutex<HashMap<(usize, String), GroupTurn>>> =
+    LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+fn turn_key(st: &Shared, group: &str) -> (usize, String) {
+    (Arc::as_ptr(st) as usize, group.to_string())
+}
+
+fn begin_user_turn(st: &Shared, group: &str) -> u64 {
+    let mut map = TURNS.lock().unwrap_or_else(|e| e.into_inner());
+    let entry = map.entry(turn_key(st, group)).or_default();
+    entry.generation += 1;
+    entry.picked.clear();
+    entry.passed.clear();
+    entry.pass_now.clear();
+    entry.bot_turns = 0;
+    entry.generation
+}
+
+fn commit_pick(st: &Shared, group: &str, generation: u64, answer: &[String]) -> bool {
+    let mut map = TURNS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(entry) = map.get_mut(&turn_key(st, group)) else { return false };
+    if entry.generation != generation {
+        return false;
+    }
+    entry.picked = answer.to_vec();
+    true
+}
+
+fn commit_handover(st: &Shared, group: &str, generation: u64, next: &[String]) -> bool {
+    let mut map = TURNS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(entry) = map.get_mut(&turn_key(st, group)) else { return false };
+    if entry.generation != generation {
+        return false;
+    }
+    for id in next {
+        if !entry.picked.contains(id) {
+            entry.picked.push(id.clone());
+        }
+    }
+    true
+}
+
+fn snapshot_turn(st: &Shared, group: &str) -> (Vec<String>, Vec<String>) {
+    let map = TURNS.lock().unwrap_or_else(|e| e.into_inner());
+    map.get(&turn_key(st, group))
+        .map(|t| (t.picked.clone(), t.passed.clone()))
+        .unwrap_or_default()
+}
+
+fn clear_turn(st: &Shared, group: &str) {
+    TURNS.lock().unwrap_or_else(|e| e.into_inner()).remove(&turn_key(st, group));
+}
+
+fn claim_bot_turn(st: &Shared, group: &str) -> bool {
+    let mut map = TURNS.lock().unwrap_or_else(|e| e.into_inner());
+    let entry = map.entry(turn_key(st, group)).or_default();
+    if entry.bot_turns >= MAX_BOT_TURNS {
+        return false;
+    }
+    entry.bot_turns += 1;
+    true
+}
+
 pub fn session_key(group: &str, bot: &str) -> String {
     format!("group_session:{group}:{bot}")
 }
+
 fn seen_key(group: &str, bot: &str) -> String {
     format!("group_seen:{group}:{bot}")
-}
-fn bot_turns_key(group: &str) -> String {
-    format!("group_bot_turns:{group}")
-}
-/// The Bots picked to answer the user's latest message (a JSON list of ids).
-fn picked_key(group: &str) -> String {
-    format!("group_picked:{group}")
-}
-/// The Bots that replied PASS to the user's latest message (a JSON list of ids).
-fn passed_key(group: &str) -> String {
-    format!("group_passed:{group}")
-}
-/// "1" while a Bot's turn in the group has ended with PASS and [`after_turn`] hasn't read it yet.
-fn pass_now_key(group: &str, bot: &str) -> String {
-    format!("group_pass_now:{group}:{bot}")
-}
-fn id_list(st: &Shared, key: &str) -> Vec<String> {
-    st.db.kv_get(key).and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
 }
 
 /// The Bot's reply in this group was PASS (the runner posts nothing for it).
 pub fn note_pass(st: &Shared, group: &str, bot: &str) {
-    st.db.kv_set(&pass_now_key(group, bot), "1");
+    let mut map = TURNS.lock().unwrap_or_else(|e| e.into_inner());
+    map.entry(turn_key(st, group)).or_default().pass_now.insert(bot.to_string());
 }
 
 /// The Bot chose to stay quiet.
@@ -100,7 +153,6 @@ pub async fn create(st: &Shared, name: &str, members: &[String]) -> Result<Bot, 
     let names = names(st, &members);
     let name = if name.trim().is_empty() { join_names(&names) } else { name.trim().to_string() };
     let id = new_id();
-    // Files the user attaches in the group are saved here.
     let dir = st.data_dir.join("groups").join(&id);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let now = now_ms();
@@ -164,13 +216,13 @@ pub async fn update(st: &Shared, id: &str, name: Option<String>, members: Option
 
 pub async fn delete(st: &Shared, id: &str) -> Result<(), String> {
     let g = get_group(st, id).ok_or("No such group chat")?;
-    stop(st, id).await;
-    // Let stopping Bots finish first, so nothing is posted into the deleted chat.
-    for _ in 0..100 {
-        if working(st, id).is_empty() {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    clear_turn(st, id);
+    let bots = working(st, id);
+    if !bots.is_empty() {
+        crate::runner::add_simple(st, id, "system", "Stopped");
+    }
+    for b in &bots {
+        crate::runner::stop_and_wait(st, b).await;
     }
     st.db.delete_bot(id).map_err(|e| e.to_string())?;
     for m in &g.members {
@@ -194,7 +246,6 @@ pub async fn forget_bot(st: &Shared, bot_id: &str) {
     }
 }
 
-/// The Bots answering in this group right now.
 fn working(st: &Shared, group: &str) -> Vec<String> {
     let g = st.group_turns.lock().unwrap_or_else(|e| e.into_inner());
     g.iter().filter(|(_, v)| v.as_str() == group).map(|(k, _)| k.clone()).collect()
@@ -223,17 +274,13 @@ fn mentioned(st: &Shared, members: &[String], text: &str) -> Vec<String> {
     members.iter().filter(|m| lower.contains(&format!("@{}", name_of(st, m).to_lowercase()))).cloned().collect()
 }
 
-/// The user wrote in the group. The Bots they @mentioned answer, or only `only` (the Bot whose
-/// question they answered), or otherwise the Bots [`pick`] chooses (usually one).
+/// The user wrote in the group. Bumps the turn generation so any older in-flight `pick()` aborts.
 pub async fn user_posted(st: &Shared, group: &Bot, text: &str, only: Option<&str>) {
-    st.db.kv_set(&bot_turns_key(&group.id), "0");
-    st.db.kv_set(&passed_key(&group.id), "[]");
+    let generation = begin_user_turn(st, &group.id);
     let chosen = match only.filter(|o| group.members.iter().any(|m| m == o)) {
         Some(o) => vec![o.to_string()],
         None => mentioned(st, &group.members, text),
     };
-    // A Bot here waiting on a card: the user moved on, so the card is skipped and the Bot reads
-    // the new message right after.
     let mut cut = false;
     for b in working(st, &group.id) {
         if st.approvals.lock().await.values().any(|p| p.bot_id == b) {
@@ -245,7 +292,6 @@ pub async fn user_posted(st: &Shared, group: &Bot, text: &str, only: Option<&str
         crate::runner::add_event(st, &group.id, "Stopped to read your new message", json!({"kind": "steered"}));
     }
     let (st, group, text) = (st.clone(), group.clone(), text.to_string());
-    // Picking takes a few seconds, so the message is saved and shown first.
     tokio::spawn(async move {
         let answer = if !chosen.is_empty() {
             chosen
@@ -257,16 +303,15 @@ pub async fn user_posted(st: &Shared, group: &Bot, text: &str, only: Option<&str
             crate::runner::set_activity(&st, &group.id, None).await;
             p
         };
-        st.db.kv_set(&picked_key(&group.id), &json!(answer).to_string());
+        if !commit_pick(&st, &group.id, generation, &answer) {
+            return;
+        }
         for m in answer {
             crate::runner::enqueue_group(&st, &m, &group.id, false).await;
         }
     });
 }
 
-/// Which of the Bots in `among` should answer the user's message: a fast model reads the Bots' jobs
-/// and the recent chat and picks the one that fits (more only when the user asks for several, or
-/// for separate things that are different Bots' jobs). If that fails, the Bot that spoke last answers.
 async fn pick(st: &Shared, group: &Bot, text: &str, among: &[String]) -> Vec<String> {
     let bots: Vec<Bot> = among.iter().filter_map(|m| st.db.get_bot(m).ok().flatten()).collect();
     let recent = st.db.list_messages(&group.id, None, 12).unwrap_or_default();
@@ -307,7 +352,6 @@ async fn pick(st: &Shared, group: &Bot, text: &str, among: &[String]) -> Vec<Str
     if picked.is_empty() { fallback() } else { picked }
 }
 
-/// The ids of the Bots named in the picker's `{"answer": [...]}` reply.
 fn parse_pick(reply: &str, bots: &[(String, String)]) -> Vec<String> {
     let (Some(a), Some(b)) = (reply.find('{'), reply.rfind('}')) else { return vec![] };
     let Ok(v) = serde_json::from_str::<Value>(&reply[a..=b.max(a)]) else { return vec![] };
@@ -325,6 +369,7 @@ fn parse_pick(reply: &str, bots: &[(String, String)]) -> Vec<String> {
 
 /// "Clear chat" in the group: each Bot starts a fresh conversation there.
 pub async fn forget_history(st: &Shared, g: &Bot) {
+    clear_turn(st, &g.id);
     stop(st, &g.id).await;
     for m in &g.members {
         for k in [session_key(&g.id, m), seen_key(&g.id, m)] {
@@ -336,15 +381,14 @@ pub async fn forget_history(st: &Shared, g: &Bot) {
 /// "Try again" on an error in the group: the Bots picked for the user's last message try again.
 pub async fn retry(st: &Shared, group: &str) -> Result<(), String> {
     let g = get_group(st, group).ok_or("No such group chat")?;
-    let picked = id_list(st, &picked_key(group));
+    let (picked, _) = snapshot_turn(st, group);
     for m in g.members.iter().filter(|m| picked.is_empty() || picked.contains(m)) {
         crate::runner::enqueue_group(st, m, group, false).await;
     }
     Ok(())
 }
 
-/// The message for a Bot's turn: what was said in the group since its last turn there. None when
-/// there's nothing new for it (then the turn is skipped).
+/// The message for a Bot's turn: what was said in the group since its last turn there.
 pub fn turn_prompt(st: &Shared, group: &str, bot: &str, winding_down: bool) -> Option<String> {
     let g = get_group(st, group)?;
     if !g.members.iter().any(|m| m == bot) {
@@ -376,7 +420,6 @@ pub fn turn_prompt(st: &Shared, group: &str, bot: &str, winding_down: bool) -> O
             _ => continue,
         };
         let mut text = truncate_chars(m.text.trim(), 4000);
-        // Files the user attached, with full paths (they're in the group's folder, not the Bot's).
         if let Some(files) = m.meta.get("attachments").and_then(Value::as_array) {
             for f in files.iter().filter_map(|a| a.get("path").and_then(Value::as_str)) {
                 let full = std::path::Path::new(&g.workdir).join(f);
@@ -394,32 +437,34 @@ pub fn turn_prompt(st: &Shared, group: &str, bot: &str, winding_down: bool) -> O
     let mut p = crate::reactions::take_notes(st, group, bot);
     p.push_str(&format!("<obot_group name=\"{}\">\n{}\n</obot_group>", g.name.replace('"', "'"), lines.join("\n\n")));
     if !winding_down {
-        let passed = id_list(st, &passed_key(group));
+        let (picked, passed) = snapshot_turn(st, group);
         let others: Vec<String> =
-            id_list(st, &picked_key(group)).iter().filter(|m| m.as_str() != bot && !passed.contains(m)).map(|m| name_of(st, m)).collect();
+            picked.iter().filter(|m| m.as_str() != bot && !passed.contains(m)).map(|m| name_of(st, m)).collect();
         if !others.is_empty() {
-            p.push_str(&format!("\n[oBot: {} also answer this message. Do only your part.]", join_names(&others)));
+            p.push('\n');
+            p.push_str(&obot_note(&format!("{} also answer this message. Do only your part.", join_names(&others))));
         }
-        // The message was handed over to this Bot (see `hand_over`).
         let quiet: Vec<String> = passed.iter().filter(|m| m.as_str() != bot).map(|m| name_of(st, m)).collect();
         if !quiet.is_empty() {
             let last_left = g.members.iter().all(|m| m == bot || passed.contains(m));
-            p.push_str(&format!(
-                "\n[oBot: {} passed on the user's message{}]",
+            p.push('\n');
+            p.push_str(&obot_note(&format!(
+                "{} passed on the user's message{}",
                 join_names(&quiet),
                 if last_left {
                     " and no other Bot is left, so answer it yourself: don't reply PASS. If you can't do what it asks, say so and say what would help."
                 } else {
                     ", so it's yours now."
                 }
-            ));
+            )));
         }
     }
     if winding_down {
-        p.push_str(
-            "\n[oBot: Another Bot in the group named you. Answer if it asked you something; otherwise reply PASS. \
-             Keep it short and don't start a new back-and-forth.]",
-        );
+        p.push('\n');
+        p.push_str(&obot_note(
+            "Another Bot in the group named you. Answer if it asked you something; otherwise reply PASS. \
+             Keep it short and don't start a new back-and-forth.",
+        ));
     }
     Some(p)
 }
@@ -431,14 +476,10 @@ pub fn rewind(st: &Shared, group: &str, bot: &str) {
     }
 }
 
-/// What happens to the user's message once a Bot picked for it has replied PASS.
 #[derive(Debug, PartialEq)]
 enum AfterPass {
-    /// Another Bot picked for it hasn't passed: that one answers.
     Wait,
-    /// Everyone picked has passed: one of these members gets it.
     Ask(Vec<String>),
-    /// Every member has passed.
     Nobody,
 }
 
@@ -450,23 +491,34 @@ fn after_pass(members: &[String], picked: &[String], passed: &[String]) -> After
     if left.is_empty() { AfterPass::Nobody } else { AfterPass::Ask(left) }
 }
 
-/// A Bot picked for the user's message replied PASS. When everyone picked has passed, the message
-/// goes to another member: the one a fast model picks from those left, and the last one left is
-/// told to answer (see [`turn_prompt`]). If that one passes too, the chat says so. Before this, a
-/// message whose one picked Bot passed got no answer and the chat showed nothing.
-async fn hand_over(st: &Shared, g: &Bot, bot: &str) {
-    let mut picked = id_list(st, &picked_key(&g.id));
-    let mut passed = id_list(st, &passed_key(&g.id));
-    // A Bot that another Bot named may stay quiet, and a Bot passes on a message only once.
-    if !picked.iter().any(|m| m == bot) || passed.iter().any(|m| m == bot) {
-        return;
+/// Atomically consume a Bot's PASS flag, record it in `passed`, and decide the handover under one lock.
+fn take_pass_and_decide(st: &Shared, group: &str, members: &[String], bot: &str) -> Option<(u64, AfterPass)> {
+    let mut map = TURNS.lock().unwrap_or_else(|e| e.into_inner());
+    let entry = map.get_mut(&turn_key(st, group))?;
+    if !entry.pass_now.remove(bot) {
+        return None;
     }
-    passed.push(bot.to_string());
-    st.db.kv_set(&passed_key(&g.id), &json!(passed).to_string());
-    let next = match after_pass(&g.members, &picked, &passed) {
+    if !entry.picked.iter().any(|m| m == bot) || entry.passed.iter().any(|m| m == bot) {
+        return None;
+    }
+    entry.passed.push(bot.to_string());
+    let decision = after_pass(members, &entry.picked, &entry.passed);
+    Some((entry.generation, decision))
+}
+
+async fn hand_over(st: &Shared, g: &Bot, bot: &str) {
+    let Some((generation, decision)) = take_pass_and_decide(st, &g.id, &g.members, bot) else {
+        return;
+    };
+    let next = match decision {
         AfterPass::Wait => return,
         AfterPass::Nobody => {
-            crate::runner::add_event(st, &g.id, "No Bot took this message. Write @ and a Bot's name to ask one directly.", json!({"kind": "no-answer"}));
+            crate::runner::add_event(
+                st,
+                &g.id,
+                "No Bot took this message. Write @ and a Bot's name to ask one directly.",
+                json!({"kind": "no-answer"}),
+            );
             return;
         }
         AfterPass::Ask(left) if left.len() == 1 => left,
@@ -477,19 +529,18 @@ async fn hand_over(st: &Shared, g: &Bot, bot: &str) {
             next
         }
     };
-    picked.extend(next.iter().cloned());
-    st.db.kv_set(&picked_key(&g.id), &json!(picked).to_string());
+    if !commit_handover(st, &g.id, generation, &next) {
+        return;
+    }
     for m in next {
         crate::runner::enqueue_group(st, &m, &g.id, false).await;
     }
 }
 
 /// After a Bot's turn: members it @named get a turn too (up to the cap per user message). If it
-/// replied PASS to the user's message, another member may get the message (see [`hand_over`]).
+/// replied PASS to the user's message, another member may get the message.
 pub async fn after_turn(st: &Shared, group: &str, bot: &str, started: i64) {
     let Some(g) = get_group(st, group) else { return };
-    let passed_now = st.db.kv_get(&pass_now_key(group, bot)).is_some_and(|v| v == "1");
-    st.db.kv_set(&pass_now_key(group, bot), "");
     let said: String = st
         .db
         .list_messages(group, None, 100)
@@ -500,18 +551,18 @@ pub async fn after_turn(st: &Shared, group: &str, bot: &str, started: i64) {
         .collect::<Vec<_>>()
         .join("\n");
     if said.is_empty() {
-        if passed_now {
-            hand_over(st, &g, bot).await;
-        }
+        hand_over(st, &g, bot).await;
         return;
+    }
+    // Clear any stale pass flag if the Bot ended up speaking.
+    if let Some(entry) = TURNS.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&turn_key(st, group)) {
+        entry.pass_now.remove(bot);
     }
     let others: Vec<String> = g.members.iter().filter(|m| m.as_str() != bot).cloned().collect();
     for m in mentioned(st, &others, &said) {
-        let used: i64 = st.db.kv_get(&bot_turns_key(group)).and_then(|s| s.parse().ok()).unwrap_or(0);
-        if used >= MAX_BOT_TURNS {
+        if !claim_bot_turn(st, group) {
             return;
         }
-        st.db.kv_set(&bot_turns_key(group), &(used + 1).to_string());
         crate::runner::enqueue_group(st, &m, group, true).await;
     }
 }
@@ -562,13 +613,50 @@ mod tests {
     fn a_passed_message_goes_to_the_next_bot() {
         let v = |x: &[&str]| x.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         let members = v(&["a", "b", "c"]);
-        // The one picked Bot passed: the other two are asked.
         assert_eq!(after_pass(&members, &v(&["a"]), &v(&["a"])), AfterPass::Ask(v(&["b", "c"])));
-        // Two were picked and only one passed: the other one answers.
         assert_eq!(after_pass(&members, &v(&["a", "b"]), &v(&["a"])), AfterPass::Wait);
-        // The message was handed to "b", which passed too: only "c" is left.
         assert_eq!(after_pass(&members, &v(&["a", "b"]), &v(&["a", "b"])), AfterPass::Ask(v(&["c"])));
         assert_eq!(after_pass(&members, &v(&["a", "b", "c"]), &v(&["a", "b", "c"])), AfterPass::Nobody);
+    }
+
+    #[test]
+    fn concurrent_passes_are_atomic_and_stale_picks_abort_on_generation_bump() {
+        let d = std::env::temp_dir().join(format!("obot-group-turn-{}", new_id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let st = crate::state::test_state(&d);
+        let members = vec!["a".to_string(), "b".to_string(), "c".to_string()];
+
+        // Generation 1 picks both "a" and "b".
+        let gen1 = begin_user_turn(&st, "g1");
+        assert!(commit_pick(&st, "g1", gen1, &["a".into(), "b".into()]));
+
+        // Both bots PASS concurrently: exactly one gets Wait and the other gets Ask(["c"]).
+        note_pass(&st, "g1", "a");
+        note_pass(&st, "g1", "b");
+        let st1 = st.clone();
+        let st2 = st.clone();
+        let m1 = members.clone();
+        let m2 = members.clone();
+        let h1 = std::thread::spawn(move || take_pass_and_decide(&st1, "g1", &m1, "a"));
+        let h2 = std::thread::spawn(move || take_pass_and_decide(&st2, "g1", &m2, "b"));
+        let r1 = h1.join().unwrap().unwrap().1;
+        let r2 = h2.join().unwrap().unwrap().1;
+        assert!(
+            (r1 == AfterPass::Wait && r2 == AfterPass::Ask(vec!["c".into()]))
+                || (r2 == AfterPass::Wait && r1 == AfterPass::Ask(vec!["c".into()])),
+            "expected one Wait and one Ask([c]), got {r1:?} and {r2:?}"
+        );
+
+        // User posts a newer message -> generation bumps; stale pick/handover from gen1 abort cleanly.
+        let gen2 = begin_user_turn(&st, "g1");
+        assert!(gen2 > gen1);
+        assert!(!commit_pick(&st, "g1", gen1, &["a".into()]));
+        assert!(!commit_handover(&st, "g1", gen1, &["c".into()]));
+        assert!(snapshot_turn(&st, "g1").0.is_empty());
+        assert!(commit_pick(&st, "g1", gen2, &["c".into()]));
+        assert_eq!(snapshot_turn(&st, "g1").0, vec!["c".to_string()]);
+        clear_turn(&st, "g1");
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

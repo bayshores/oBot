@@ -18,9 +18,8 @@ fn send(out: &Arc<Mutex<std::io::Stdout>>, msg: Value) {
 }
 
 fn ask_server(url: &str, token: &str, bot_id: &str, args: &Value) -> Value {
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(10))
-        .build(); // no read timeout: the user may take a while to answer
+    // Allow generous read time: the user has up to 10 minutes to click Allow / Deny.
+    let agent = crate::util::http_agent_with_timeout(Duration::from_secs(10), Duration::from_secs(700));
     let body = json!({
         "bot_id": bot_id,
         "tool_name": args.get("tool_name").cloned().unwrap_or(json!("")),
@@ -41,12 +40,9 @@ fn ask_server(url: &str, token: &str, bot_id: &str, args: &Value) -> Value {
 
 /// Returns (text, is_error, optional (base64 image, mime type)).
 fn call_tool(url: &str, token: &str, bot_id: &str, name: &str, args: &Value) -> (String, bool, Option<(String, String)>) {
-    // These wait for the user's Allow / Deny, which can take a while.
-    let agent = if name == "delete_bot" || name == "permission_rules" || crate::accounts::waits_for_user(name) || crate::calendar::waits_for_user(name) || crate::drive::waits_for_user(name) || crate::github::waits_for_user(name) || crate::jobs::waits_for_user(name) || crate::user_computers::waits_for_user(name) {
-        ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(10)).build()
-    } else {
-        ureq::AgentBuilder::new().timeout(Duration::from_secs(120)).build()
-    };
+    // Tools that wait for the user's Allow / Deny (or a long command on their computer) need a longer timeout.
+    let timeout = if crate::tools::waits_for_user(name) { Duration::from_secs(700) } else { Duration::from_secs(120) };
+    let agent = crate::util::http_agent_with_timeout(Duration::from_secs(10), timeout);
     match agent
         .post(&format!("{url}/api/internal/tool"))
         .set("Authorization", &format!("Bearer {token}"))

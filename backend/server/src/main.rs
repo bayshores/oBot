@@ -177,7 +177,7 @@ fn main() -> anyhow::Result<()> {
         None => {}
     }
 
-    let loopback = host == "localhost" || host.parse::<std::net::IpAddr>().map_or(false, |i| i.is_loopback());
+    let loopback = host == "localhost" || host.parse::<std::net::IpAddr>().is_ok_and(|i| i.is_loopback());
     if !loopback {
         eprintln!();
         eprintln!("  !!  WARNING: --host {host} makes oBot reachable from other computers on the network.");
