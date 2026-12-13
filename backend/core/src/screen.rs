@@ -290,7 +290,7 @@ impl Daemon {
 // ------------------------------------------------------------------ screen lifecycle (lock-free ensure)
 
 struct Screen { display: u16, password: String, child: Child, daemon: Arc<Daemon>, last_used: i64, viewers: usize }
-enum Slot { Starting(watch::Receiver<Option<Result<(), String>>>), Running(Screen) }
+enum Slot { Starting(watch::Receiver<Option<Result<(), String>>>), Running(Box<Screen>) }
 #[derive(Default)]
 struct Inner { slots: HashMap<String, Slot>, reserved_displays: HashSet<u16> }
 
@@ -359,7 +359,7 @@ impl Screens {
                         let mut g = self.inner.lock().unwrap();
                         if let Some(d) = guard.display.take() { g.reserved_displays.remove(&d); }
                         match res {
-                            Ok((screen, info)) if matches!(g.slots.get(bot_id), Some(Slot::Starting(_))) => { trim_daemon = Some(screen.daemon.clone()); g.slots.insert(bot_id.into(), Slot::Running(screen)); Ok(info) }
+                            Ok((screen, info)) if matches!(g.slots.get(bot_id), Some(Slot::Starting(_))) => { trim_daemon = Some(screen.daemon.clone()); g.slots.insert(bot_id.into(), Slot::Running(Box::new(screen))); Ok(info) }
                             Ok((screen, _)) => { cancelled_screen = Some(screen); Err("The screen was stopped while starting".into()) }
                             Err(e) => { if matches!(g.slots.get(bot_id), Some(Slot::Starting(_))) { g.slots.remove(bot_id); } Err(e) }
                         }
@@ -441,7 +441,11 @@ impl Screens {
         if let Some(d) = { let g = self.inner.lock().unwrap(); match g.slots.get(bot_id) { Some(Slot::Running(s)) if s.daemon.is_alive() => Some(s.daemon.clone()), _ => None } } { return Ok(d); }
         let cfg = state.config.read().await.clone();
         let fresh = Daemon::spawn(&cfg, info.display, bot_id).await?;
-        if { let mut g = self.inner.lock().unwrap(); if let Some(Slot::Running(s)) = g.slots.get_mut(bot_id) { s.daemon = fresh.clone(); true } else { false } } { return Ok(fresh); }
+        let installed = {
+            let mut g = self.inner.lock().unwrap();
+            if let Some(Slot::Running(s)) = g.slots.get_mut(bot_id) { s.daemon = fresh.clone(); true } else { false }
+        };
+        if installed { return Ok(fresh); }
         fresh.kill().await;
         Err("The screen was stopped".into())
     }
@@ -460,7 +464,7 @@ impl Screens {
     pub async fn running_ids(&self) -> Vec<String> {
         let mut g = self.inner.lock().unwrap();
         g.slots.retain(|_, s| match s { Slot::Running(r) => matches!(r.child.try_wait(), Ok(None)), Slot::Starting(_) => true });
-        g.slots.iter().filter_map(|(id, s)| matches!(s, Slot::Running(_)).then(|| id.clone())).collect()
+        g.slots.iter().filter(|(_, s)| matches!(s, Slot::Running(_))).map(|(id, _)| id.clone()).collect()
     }
 
     pub async fn stop(&self, state: &Shared, bot_id: &str) {

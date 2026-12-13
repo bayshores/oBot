@@ -454,7 +454,7 @@ pub fn remember_values(cfg: &Config) {
     for v in cfg.secret_values() {
         add(&v);
     }
-    vals.sort_by(|a, b| b.len().cmp(&a.len()));
+    vals.sort_by_key(|a| std::cmp::Reverse(a.len()));
     vals.dedup();
     if let Ok(mut k) = KNOWN.write() {
         *k = vals;
@@ -571,9 +571,11 @@ mod tests {
 
     #[test]
     fn remember_values_redacts_every_secret_class() {
-        let mut cfg = Config::default();
-        cfg.token = "owner-tok-123456".into();
-        cfg.api_key = "sk-ant-secret-123456".into();
+        let mut cfg = Config {
+            token: "owner-tok-123456".into(),
+            api_key: "sk-ant-secret-123456".into(),
+            ..Default::default()
+        };
         cfg.connection.token = "conn-tok-123456".into();
         cfg.vault.push(Secret { name: "V".into(), value: "vault-val-123456".into(), ..Default::default() });
         cfg.logins.push(crate::logins::Login { password: "login-pw-123456".into(), ..Default::default() });

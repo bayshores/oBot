@@ -220,6 +220,50 @@ pub fn supervise(args: Vec<String>) -> ! {
     }
 }
 
+/// Download and put in place the newest version, stop working Bots and restart under the supervisor.
+pub async fn apply_update(st: &crate::state::Shared) -> Result<String, String> {
+    let version = tokio::task::spawn_blocking(|| install(crate::VERSION))
+        .await
+        .map_err(|e| e.to_string())??;
+    let running: Vec<String> = st.runs.lock().await.keys().cloned().collect();
+    for id in &running {
+        crate::runner::stop(st, id).await;
+    }
+    tracing::info!("updated to oBot {version}; starting again");
+    tokio::spawn(async {
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        std::process::exit(RESTART_CODE);
+    });
+    Ok(version)
+}
+
+/// Installs new versions by itself (Settings › Updates › Update automatically): checks a few
+/// minutes after start and every few hours, and installs only while no Bot is working.
+pub fn spawn_auto_update(st: crate::state::Shared) {
+    tokio::spawn(async move {
+        let mut wait = Duration::from_secs(300);
+        loop {
+            tokio::time::sleep(wait).await;
+            wait = Duration::from_secs(3 * 3600);
+            if !st.config.read().await.auto_update {
+                continue;
+            }
+            let found = tokio::task::spawn_blocking(|| status(crate::VERSION)).await.unwrap_or_default();
+            if found["can_install"] != true {
+                continue;
+            }
+            if !st.runs.lock().await.is_empty() {
+                wait = Duration::from_secs(600); // a Bot is working: try again soon
+                continue;
+            }
+            match apply_update(&st).await {
+                Ok(v) => tracing::info!("automatic update to oBot {v}"),
+                Err(e) => tracing::warn!("automatic update failed: {e}"),
+            }
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

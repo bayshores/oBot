@@ -240,17 +240,63 @@ fn free_path(dir: &Path, name: &str) -> PathBuf {
     path
 }
 
+/// Ensure a download URL points strictly to this app's local server or its configured paired
+/// remote oBot server, under `/api/bots/.../files/...` with no path traversal.
+fn validate_save_url(raw: &str, local_port: u16, remote_url: Option<&str>) -> Result<url::Url, String> {
+    let parsed = url::Url::parse(raw.trim()).map_err(|_| "Only files from oBot can be saved".to_string())?;
+    if !matches!(parsed.scheme(), "http" | "https") || !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("Only files from oBot can be saved".into());
+    }
+    let path = parsed.path();
+    let lower_path = path.to_ascii_lowercase();
+    if !path.starts_with("/api/bots/")
+        || !path.contains("/files/")
+        || path.contains('\\')
+        || lower_path.contains("%2e%2e")
+        || lower_path.contains("%5c")
+        || parsed.path_segments().is_some_and(|mut segs| segs.any(|s| s == ".."))
+    {
+        return Err("Only files from oBot can be saved".into());
+    }
+
+    let matches_local = local_port > 0
+        && parsed.scheme() == "http"
+        && matches!(parsed.host_str(), Some("127.0.0.1" | "localhost"))
+        && parsed.port_or_known_default() == Some(local_port);
+
+    let matches_remote = remote_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|u| url::Url::parse(u).ok())
+        .is_some_and(|base| {
+            matches!(base.scheme(), "http" | "https")
+                && parsed.scheme() == base.scheme()
+                && parsed.host_str() == base.host_str()
+                && parsed.port_or_known_default() == base.port_or_known_default()
+        });
+
+    if !(matches_local || matches_remote) {
+        return Err("Only files from your connected oBot computer can be saved".into());
+    }
+    Ok(parsed)
+}
+
 /// Save a file a Bot sent into Downloads, then open it (`open`) or show it in Finder. The app
 /// downloads it itself: the window can't show a file in a new window or reliably save one from the
 /// remote computer. Returns the saved file's name and whether it was opened.
 #[tauri::command]
 async fn save_file(url: String, name: String, open: bool) -> Result<(String, bool), String> {
-    if !(url.starts_with("https://") || url.starts_with("http://")) || !url.contains("/files/") {
-        return Err("Only files from oBot can be saved".into());
-    }
     tauri::async_runtime::spawn_blocking(move || {
+        let (port, remote_url) = (mac_host::port(), mac_host::remote_server_url());
+        let validated = validate_save_url(&url, port, remote_url.as_deref())?;
         let dir = dirs::download_dir().ok_or("Couldn't find the Downloads folder")?;
-        let resp = ureq::get(&url).timeout(std::time::Duration::from_secs(300)).call().map_err(|e| e.to_string())?;
+        let resp = obot_core::util::http_agent_with_timeout(
+            std::time::Duration::from_secs(10),
+            std::time::Duration::from_secs(300),
+        )
+        .get(validated.as_str())
+        .call()
+        .map_err(|e| e.to_string())?;
         let path = free_path(&dir, &name);
         let part = path.with_file_name(format!(".{}.part", path.file_name().unwrap_or_default().to_string_lossy()));
         let saved = std::fs::File::create(&part)
@@ -323,24 +369,59 @@ mod mac_host {
     pub const DEFAULT_PORT: u16 = 7777;
 
     static CAFFEINE: Mutex<Option<Child>> = Mutex::new(None);
-    static SERVER_STATE: OnceLock<obot_core::state::Shared> = OnceLock::new();
-    static BOUND_PORT: OnceLock<u16> = OnceLock::new();
+    static LOCAL_SERVER: OnceLock<(u16, String)> = OnceLock::new();
 
-    pub fn init(state: obot_core::state::Shared, port: u16) {
-        let _ = SERVER_STATE.set(state.clone());
-        let _ = BOUND_PORT.set(port);
-        let awake = tauri::async_runtime::block_on(async { state.config.read().await.keep_awake });
+    pub fn init(port: u16, token: String) {
+        let _ = LOCAL_SERVER.set((port, token));
+        let awake = fetch_settings()
+            .and_then(|v| v.get("keep_awake").and_then(serde_json::Value::as_bool))
+            .unwrap_or(false);
         if awake {
             let _ = apply_keep_awake(true);
         }
     }
 
-    pub fn state() -> Option<&'static obot_core::state::Shared> {
-        SERVER_STATE.get()
+    pub fn port() -> u16 {
+        LOCAL_SERVER.get().map(|(p, _)| *p).unwrap_or(0)
     }
 
-    pub fn port() -> u16 {
-        BOUND_PORT.get().copied().unwrap_or(0)
+    fn fetch_settings() -> Option<serde_json::Value> {
+        let (port, token) = LOCAL_SERVER.get()?;
+        obot_core::util::http_agent()
+            .get(&format!("http://127.0.0.1:{port}/api/settings"))
+            .set("Authorization", &format!("Bearer {token}"))
+            .call()
+            .ok()?
+            .into_json()
+            .ok()
+    }
+
+    pub fn remote_server_url() -> Option<String> {
+        let (port, token) = LOCAL_SERVER.get()?;
+        let v: serde_json::Value = obot_core::util::http_agent()
+            .get(&format!("http://127.0.0.1:{port}/api/connection"))
+            .set("Authorization", &format!("Bearer {token}"))
+            .call()
+            .ok()?
+            .into_json()
+            .ok()?;
+        if v.get("mode").and_then(serde_json::Value::as_str) != Some("remote") {
+            return None;
+        }
+        let url = v.get("url").and_then(serde_json::Value::as_str)?.trim();
+        (!url.is_empty()).then(|| url.to_string())
+    }
+
+    pub fn persist_keep_awake(enable: bool) -> Result<(), String> {
+        let Some((port, token)) = LOCAL_SERVER.get() else {
+            return Ok(());
+        };
+        obot_core::util::http_agent()
+            .put(&format!("http://127.0.0.1:{port}/api/settings"))
+            .set("Authorization", &format!("Bearer {token}"))
+            .send_json(serde_json::json!({ "keep_awake": enable }))
+            .map_err(|e| format!("Couldn't save keep-awake setting: {e}"))?;
+        Ok(())
     }
 
     pub fn plist_path() -> Option<PathBuf> {
@@ -458,12 +539,9 @@ async fn mac_host_set(login_item: Option<bool>, keep_awake: Option<bool>) -> Res
     }
     if let Some(v) = keep_awake {
         mac_host::apply_keep_awake(v)?;
-        if let Some(st) = mac_host::state() {
-            st.config.write().await.keep_awake = v;
-            let _ = st.save_config().await;
-            let settings = st.config.read().await.settings_json();
-            st.emit("settings.updated", serde_json::json!({ "settings": settings }));
-        }
+        tauri::async_runtime::spawn_blocking(move || mac_host::persist_keep_awake(v))
+            .await
+            .map_err(|e| e.to_string())??;
     }
     Ok(mac_host::status_json().await)
 }
@@ -517,7 +595,7 @@ fn main() {
     })
     .expect("oBot couldn't start its local server");
 
-    mac_host::init(server.state.clone(), server.addr.port());
+    mac_host::init(server.addr.port(), server.token.clone());
     let server_state = server.state.clone();
     let url = format!("http://127.0.0.1:{}/?token={}", server.addr.port(), server.token);
 
@@ -716,10 +794,50 @@ mod tests {
     fn only_documents_open_by_themselves() {
         assert!(safe_to_open(Path::new("/x/notes.TXT")));
         assert!(safe_to_open(Path::new("/x/report.pdf")));
-        assert!(!safe_to_open(Path::new("/x/run.command")));
-        assert!(!safe_to_open(Path::new("/x/setup.sh")));
-        assert!(!safe_to_open(Path::new("/x/App.app")));
-        assert!(!safe_to_open(Path::new("/x/noext")));
+        for blocked in [
+            "/x/run.command",
+            "/x/setup.sh",
+            "/x/App.app",
+            "/x/noext",
+            "/x/installer.dmg",
+            "/x/installer.pkg",
+            "/x/script.exe",
+            "/x/script.bat",
+            "/x/script.ps1",
+            "/x/payload.jar",
+            "/x/page.html",
+            "/x/vector.svg",
+        ] {
+            assert!(!safe_to_open(Path::new(blocked)), "must not auto-open {blocked}");
+        }
+    }
+
+    #[test]
+    fn save_file_url_allows_only_configured_obot_servers_and_files_path() {
+        assert!(validate_save_url("http://127.0.0.1:7777/api/bots/b1/files/report.pdf?fk=abc", 7777, None).is_ok());
+        assert!(validate_save_url("http://localhost:7777/api/bots/b1/files/sub/img.png", 7777, None).is_ok());
+        assert!(validate_save_url(
+            "https://home-pc.tail1234.ts.net/api/bots/b1/files/pic.jpg?fk=xyz",
+            7777,
+            Some("https://home-pc.tail1234.ts.net"),
+        )
+        .is_ok());
+
+        for bad in [
+            "https://evil.example/api/bots/b1/files/payload.pdf",
+            "http://127.0.0.1:9999/api/bots/b1/files/report.pdf",
+            "http://127.0.0.1:7777/api/settings",
+            "http://127.0.0.1:7777/api/bots/b1/files/../../etc/passwd",
+            "http://127.0.0.1:7777/api/bots/b1/files/%2e%2e/secret",
+            "http://user@127.0.0.1:7777/api/bots/b1/files/a.txt",
+            "file:///etc/passwd",
+            "http://home-pc.tail1234.ts.net/api/bots/b1/files/pic.jpg",
+        ] {
+            assert!(
+                validate_save_url(bad, 7777, Some("https://home-pc.tail1234.ts.net")).is_err(),
+                "must reject {bad}"
+            );
+        }
     }
 
     #[test]

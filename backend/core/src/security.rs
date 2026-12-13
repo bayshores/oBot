@@ -221,7 +221,7 @@ fn split_host_port(hostport: &str) -> (&str, Option<&str>) {
 }
 
 fn is_loopback_name(host: &str) -> bool {
-    host.eq_ignore_ascii_case("localhost") || host.parse::<IpAddr>().map_or(false, |i| i.is_loopback())
+    host.eq_ignore_ascii_case("localhost") || host.parse::<IpAddr>().is_ok_and(|i| i.is_loopback())
 }
 
 /// Is the Host header one we expect? Blocks DNS-rebinding tricks, where a web page's own

@@ -757,7 +757,7 @@ pub(crate) fn choose(cfg: &Config, bot: &Bot, args: &Value) -> Result<Account, S
 
 /// Ask the user with an Allow / Deny card. Never offers "Always allow".
 pub(crate) async fn confirm(st: &Shared, bot: &Bot, tool: &str, summary: &str, input: Value, reason: &str) -> Result<bool, String> {
-    crate::api::ask_approval(st, &bot.id, &format!("mcp__obot__{tool}"), summary, &input, "", reason, None)
+    crate::review::ask_approval(st, &bot.id, &format!("mcp__obot__{tool}"), summary, &input, "", reason, None)
         .await
         .map_err(|e| e.to_string())
 }

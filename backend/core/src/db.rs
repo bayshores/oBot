@@ -582,6 +582,7 @@ impl Db {
 
     /// (week cost, total cost, per bot [(bot_id, cost, chat turns, routine runs)]). A turn that used
     /// two models is two rows with the same time, so turns are counted by distinct times.
+    #[allow(clippy::type_complexity)]
     pub fn usage_summary(&self, week_start: i64) -> anyhow::Result<(f64, f64, Vec<(String, f64, i64, i64)>)> {
         let c = self.c();
         let week: f64 = c.query_row(

@@ -124,7 +124,7 @@ async fn start(st: &Shared, bot: &Bot, args: &Value) -> Result<String, String> {
     let input = json!({ "command": command, "description": format!("Run in the background: {name}") });
     // In WSL mode the Bot's own commands run in Claude Code's sandbox, but jobs don't, so the user always decides.
     let outside_sandbox = cfg!(windows) && st.config.read().await.runner == "wsl";
-    let allowed = crate::api::check_permission(st, &bot.id, "Bash", &input, outside_sandbox).await.map_err(|e| e.to_string())?;
+    let allowed = crate::review::check_permission(st, &bot.id, "Bash", &input, outside_sandbox).await.map_err(|e| e.to_string())?;
     if !allowed {
         return Err("The user didn't allow this command. Don't retry it; ask them in the chat if you're unsure what to do.".into());
     }
@@ -165,7 +165,7 @@ async fn start(st: &Shared, bot: &Bot, args: &Value) -> Result<String, String> {
 pub(crate) async fn run_check(st: &Shared, bot: &Bot, command: &str) -> Result<String, String> {
     let input = json!({ "command": command, "description": "Routine check before waking the Bot" });
     let outside_sandbox = cfg!(windows) && st.config.read().await.runner == "wsl";
-    if !crate::api::check_permission(st, &bot.id, "Bash", &input, outside_sandbox).await.map_err(|e| e.to_string())? {
+    if !crate::review::check_permission(st, &bot.id, "Bash", &input, outside_sandbox).await.map_err(|e| e.to_string())? {
         return Err("not allowed".into());
     }
     let cfg = st.config.read().await.clone();

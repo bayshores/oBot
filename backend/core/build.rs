@@ -23,7 +23,8 @@ fn collect(dir: &Path, root: &Path, out: &mut Vec<(String, PathBuf)>) {
 }
 
 fn main() {
-    let ui = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../frontend/ui");
+    let manifest = std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR");
+    let ui = Path::new(&manifest).join("../../frontend/ui");
     let ui = std::fs::canonicalize(&ui).expect("ui folder missing");
     println!("cargo:rerun-if-changed={}", ui.display());
     let mut files = vec![];

@@ -12,7 +12,7 @@ use std::time::Duration;
 use serde_json::{json, Value};
 use tokio::sync::{oneshot, Notify};
 
-use crate::api::Place;
+use crate::review::Place;
 use crate::db::Bot;
 use crate::jobs::{format_wakeup, status_verb_kind};
 use crate::state::Shared;
@@ -429,7 +429,7 @@ fn needs_folder(info: &Info, path: &str, is_file: Option<bool>) -> Option<String
 /// `slot.info.folders`: the remote computer's own `hello` reports the folder once `add_folder` succeeds.
 async fn allowed(st: &Shared, bot: &Bot, info: &Info, tool: &str, input: &Value, is_command: bool, open: Option<String>) -> Result<(), String> {
     let place = place(info, bot, open);
-    let ok = crate::api::check_permission_at(st, &bot.id, &format!("mcp__obot__{tool}"), input, is_command && !info.sandbox, Some(&place))
+    let ok = crate::review::check_permission_at(st, &bot.id, &format!("mcp__obot__{tool}"), input, is_command && !info.sandbox, Some(&place))
         .await
         .map_err(|e| e.to_string())?;
     if !ok { return Err(DENIED.into()); }
