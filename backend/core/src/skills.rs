@@ -21,7 +21,7 @@ const MAX_DEPTH: usize = 4;
 /// A skill's description is listed in every message, so it stays one short line.
 pub const MAX_DESCRIPTION: usize = 200;
 /// Instructions are read only when the skill is used.
-pub const MAX_BODY: usize = 20_000;
+pub const MAX_BODY: usize = 100_000;
 /// The text a skill had before its last save (one step of undo). Not copied into the plugin.
 pub const PREVIOUS: &str = "SKILL.prev.md";
 
@@ -188,6 +188,7 @@ mod tests {
         assert!(save(work, "report", "x", "  ").is_err());
         assert!(save(work, "report", &"d".repeat(MAX_DESCRIPTION + 1), "steps").is_err());
         assert!(save(work, "report", "x", &"b".repeat(MAX_BODY + 1)).is_err());
+        assert_eq!(save(work, "humanizer", "Remove AI writing patterns", &"x".repeat(30_000)), Ok(false));
 
         assert_eq!(save(work, "report", "Weekly report\n\"now\"", "1. Open the site"), Ok(false));
         let file = dir(work).join("report").join("SKILL.md");

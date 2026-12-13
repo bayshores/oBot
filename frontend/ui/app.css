@@ -609,7 +609,7 @@ b, strong { font-weight: var(--w-semibold); }
 .hb-btn:active { background: var(--secondary-hover); }
 
 /* markdown in bot bubbles */
-.md { display: flex; flex-direction: column; gap: 10px; }
+.md { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
 .md > * { margin: 0; }
 .md p { margin: 0; white-space: pre-wrap; }
 .md ul, .md ol { margin: 0; padding-left: 22px; display: flex; flex-direction: column; gap: 2px; }
@@ -632,22 +632,23 @@ b, strong { font-weight: var(--w-semibold); }
 .md .md-pic { display: inline-block; vertical-align: top; max-height: 320px; max-width: min(100%, 420px); margin: 2px 6px 2px 0; object-fit: contain; background: var(--secondary); cursor: zoom-in; }
 .md .md-pic.loading { min-width: 120px; min-height: 120px; }
 .md-pic-missing { display: inline-flex; align-items: center; gap: 6px; color: var(--text-3); font-size: 13px; }
-.code-fig { position: relative; max-width: 100%; }
+.code-fig { position: relative; max-width: 100%; min-width: 0; }
 .code-fig pre {
   margin: 0;
-  padding: 10px 12px;
+  padding: 10px 40px 10px 12px;
   border-radius: 10px;
   background: var(--code-bg);
   box-shadow: inset 0 0 0 .5px var(--b3);
   font-size: 13px;
   line-height: 19px;
   overflow-x: auto;
-  white-space: pre;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 .code-fig pre code { font-size: inherit; background: none; padding: 0; }
 .code-copy {
   position: absolute;
-  top: 5px;
+  top: 7px;
   right: 8px;
   width: 24px;
   height: 24px;
@@ -1461,6 +1462,7 @@ textarea.field { height: auto; padding: 8px 12px; resize: vertical; line-height:
 .menu-item .kbd { margin-left: auto; padding-left: 16px; color: var(--text-3); font-size: 12px; }
 .menu-item.danger, .menu-item.danger .ico { color: var(--danger-text); }
 .menu-sep { height: .5px; background: var(--b2); margin: 4px 6px; }
+.menu-meta { padding: 4px 10px 2px; font-size: 12px; line-height: 16px; color: var(--text-3); white-space: nowrap; }
 
 .lightbox { display: flex; flex-direction: column; align-items: center; gap: 10px; cursor: zoom-out; max-width: 100%; max-height: 100%; }
 .lightbox img { max-width: calc(100vw - 80px); max-height: calc(100vh - 110px); border-radius: 12px; }

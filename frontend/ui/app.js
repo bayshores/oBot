@@ -2541,7 +2541,7 @@
         if (m.text) {
           const t = m.text;
           const emoji = EMOJI_ONLY.test(t.trim());
-          const bubble = h('div', { class: 'bubble user' + (m._tmp ? ' sending' : '') + (emoji ? ' emoji' : !emoji && [...t.trim()].length <= 2 ? ' glyph' : ''), title }, t);
+          const bubble = h('div', { class: 'bubble user' + (m._tmp ? ' sending' : '') + (emoji ? ' emoji' : !emoji && [...t.trim()].length <= 2 ? ' glyph' : '') }, t);
           stack.append(bwrap(bubble, t, m));
           bubbleEnd = true;
           bubbleStart = !imgs.length && !files.length;
@@ -2552,7 +2552,7 @@
       }
       case 'bot': {
         const emoji = !m.html && EMOJI_ONLY.test((m.text || '').trim());
-        const bubble = h('div', { class: 'bubble agent' + (emoji ? ' emoji' : ''), title });
+        const bubble = h('div', { class: 'bubble agent' + (emoji ? ' emoji' : '') });
         fillBotBubble(bubble, m);
         stack.append(bwrap(bubble, null, m));
         bubbleStart = bubbleEnd = true;
@@ -2561,7 +2561,7 @@
       case 'attachment':
         stack.append(...attachmentMsg(m));
         if (m.text) {
-          stack.append(bwrap(h('div', { class: 'bubble agent', title }, m.text), m.text, m));
+          stack.append(bwrap(h('div', { class: 'bubble agent' }, m.text), m.text, m));
           bubbleEnd = true;
         }
         break;
@@ -2682,7 +2682,9 @@
     return h('div', { class: 'react-box' }, bar, grid);
   }
   function messageMenu(m, copy) {
-    return [{ el: reactBar(m) }, '-', { label: 'Reply', icon: 'reply', action: () => startReply(m) }, { label: 'Copy', icon: 'copy', action: copy }];
+    const items = [{ el: reactBar(m) }, '-', { label: 'Reply', icon: 'reply', action: () => startReply(m) }, { label: 'Copy', icon: 'copy', action: copy }];
+    if (m && m.created_at) items.push('-', { el: h('div', { class: 'menu-meta' }, fmtTime(m.created_at)) });
+    return items;
   }
   // Tapback pills on the bubble's top corner: one per emoji, at most 3, yours kept in view.
   function paintPills(w, m) {
@@ -4996,7 +4998,7 @@
     if (!b) return;
     const nameIn = h('input', { class: 'field mono', value: sk ? sk.name : '', placeholder: 'weekly-report', maxlength: '64', spellcheck: 'false', 'aria-label': 'Name', disabled: !!sk });
     const descIn = h('input', { class: 'field', value: sk ? sk.description || '' : '', placeholder: 'When should the Bot use this skill?', maxlength: '200', 'aria-label': 'Description' });
-    const bodyIn = h('textarea', { class: 'field', rows: '9', placeholder: 'The steps the Bot follows', maxlength: '20000', 'aria-label': 'Instructions' });
+    const bodyIn = h('textarea', { class: 'field', rows: '9', placeholder: 'The steps the Bot follows', maxlength: '100000', 'aria-label': 'Instructions' });
     bodyIn.value = sk ? sk.body || '' : '';
     const err = h('div', { class: 'dialog-error', role: 'alert', hidden: true });
     nameIn.addEventListener('input', () => {
