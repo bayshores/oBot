@@ -4,13 +4,13 @@
 //! for the list of your devices and checks each online one for oBot at
 //! `https://<device>.<tailnet>.ts.net/api/hello`.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
 use serde_json::{json, Value};
 
-use crate::util::hide_console;
+use crate::util::{hide_console, http_agent_with_timeout};
 
 /// Where the `tailscale` command lives on this computer, if it's installed.
 pub fn find_tailscale() -> Option<PathBuf> {
@@ -44,18 +44,27 @@ fn device(v: &Value) -> Value {
     })
 }
 
+async fn run_tailscale(ts: &Path, args: &[&str], timeout: Duration, quiet_stderr: bool) -> Result<std::process::Output, String> {
+    let mut cmd = tokio::process::Command::new(ts);
+    cmd.args(args).stdin(Stdio::null()).kill_on_drop(true);
+    if quiet_stderr {
+        cmd.stderr(Stdio::null());
+    }
+    hide_console(&mut cmd);
+    tokio::time::timeout(timeout, cmd.output())
+        .await
+        .map_err(|_| "Tailscale didn't respond in time.".to_string())?
+        .map_err(|e| format!("Couldn't run Tailscale: {e}"))
+}
+
 /// `{installed, running, needs_login, self, peers:[{name, dns, os, online}]}`
 pub async fn tailscale_status() -> Value {
     let Some(ts) = find_tailscale() else {
         return json!({ "installed": false, "running": false, "needs_login": false, "self": null, "peers": [] });
     };
-    let mut cmd = tokio::process::Command::new(&ts);
-    cmd.args(["status", "--json"]).stdin(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true);
-    hide_console(&mut cmd);
-    let out = tokio::time::timeout(Duration::from_secs(6), cmd.output()).await;
-    let v: Value = match out {
-        Ok(Ok(o)) => serde_json::from_slice(&o.stdout).unwrap_or(Value::Null),
-        _ => Value::Null,
+    let v: Value = match run_tailscale(&ts, &["status", "--json"], Duration::from_secs(6), true).await {
+        Ok(o) => serde_json::from_slice(&o.stdout).unwrap_or(Value::Null),
+        Err(_) => Value::Null,
     };
     let state = v.get("BackendState").and_then(Value::as_str).unwrap_or("");
     let running = state == "Running";
@@ -83,7 +92,7 @@ pub async fn tailscale_status() -> Value {
 
 /// Ask one address whether oBot runs there. Returns its /api/hello answer.
 pub fn probe(url: &str) -> Option<Value> {
-    let agent = ureq::AgentBuilder::new().timeout(Duration::from_millis(3500)).build();
+    let agent = http_agent_with_timeout(Duration::from_millis(3500), Duration::from_millis(3500));
     let v: Value = agent.get(&format!("{}/api/hello", url.trim_end_matches('/'))).call().ok()?.into_json().ok()?;
     // "openbot" is what computers answer before they update to oBot.
     matches!(v.get("app").and_then(Value::as_str), Some("oBot" | "openbot")).then_some(v)
@@ -120,12 +129,28 @@ pub async fn discover() -> Value {
     json!({ "tailscale": status, "found": found })
 }
 
+/// Match `host:port` only at token boundaries so `127.0.0.1:7777` never matches `127.0.0.1:77770`.
+fn contains_host_port(text: &str, host: &str, port: u16) -> bool {
+    let needle = format!("{host}:{port}");
+    let bytes = text.as_bytes();
+    let mut pos = 0;
+    while let Some(rel) = text[pos..].find(&needle) {
+        let start = pos + rel;
+        let end = start + needle.len();
+        let before_ok = start == 0 || !matches!(bytes[start - 1], b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'.' | b'-');
+        let after_ok = end == bytes.len() || !bytes[end].is_ascii_digit();
+        if before_ok && after_ok {
+            return true;
+        }
+        pos = start + 1;
+    }
+    false
+}
+
 /// Inspect `tailscale serve status` text to see whether HTTPS is forwarding to oBot's `port`
 /// or already pointing at something else.
 pub fn parse_serve_status(text: &str, port: u16, dns: &str) -> Value {
-    let target_ip = format!("127.0.0.1:{port}");
-    let target_lh = format!("localhost:{port}");
-    let serving_obot = text.contains(&target_ip) || text.contains(&target_lh);
+    let serving_obot = contains_host_port(text, "127.0.0.1", port) || contains_host_port(text, "localhost", port);
     let has_https = text.contains("https://");
     let serving_other = has_https && !serving_obot;
     let url = if serving_obot && dns.ends_with(".ts.net") {
@@ -145,12 +170,9 @@ pub async fn tailscale_serve_status(port: u16, dns: &str) -> Value {
     let Some(ts) = find_tailscale() else {
         return json!({ "serving_obot": false, "serving_other": false, "url": "" });
     };
-    let mut cmd = tokio::process::Command::new(&ts);
-    cmd.args(["serve", "status"]).stdin(Stdio::null()).kill_on_drop(true);
-    hide_console(&mut cmd);
-    let text = match tokio::time::timeout(Duration::from_secs(6), cmd.output()).await {
-        Ok(Ok(o)) => format!("{}\n{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)),
-        _ => String::new(),
+    let text = match run_tailscale(&ts, &["serve", "status"], Duration::from_secs(6), false).await {
+        Ok(o) => format!("{}\n{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)),
+        Err(_) => String::new(),
     };
     parse_serve_status(&text, port, dns)
 }
@@ -172,13 +194,10 @@ pub async fn set_tailscale_serve(port: u16, enable: bool) -> Result<Value, Strin
         if current["serving_obot"].as_bool() == Some(true) {
             return Ok(current);
         }
-        let mut cmd = tokio::process::Command::new(&ts);
-        cmd.args(["serve", "--bg", "--yes", &port.to_string()]).stdin(Stdio::null()).kill_on_drop(true);
-        hide_console(&mut cmd);
-        let out = tokio::time::timeout(Duration::from_secs(15), cmd.output())
+        let port_arg = port.to_string();
+        let out = run_tailscale(&ts, &["serve", "--bg", "--yes", &port_arg], Duration::from_secs(15), false)
             .await
-            .map_err(|_| "Tailscale Serve didn't respond in time.".to_string())?
-            .map_err(|e| format!("Couldn't run Tailscale: {e}"))?;
+            .map_err(|e| if e.contains("didn't respond") { "Tailscale Serve didn't respond in time.".to_string() } else { e })?;
         if !out.status.success() {
             let err = format!("{} {}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
             if err.to_ascii_lowercase().contains("serve is not enabled") || err.to_ascii_lowercase().contains("https") {
@@ -191,10 +210,7 @@ pub async fn set_tailscale_serve(port: u16, enable: bool) -> Result<Value, Strin
         if current["serving_obot"].as_bool() != Some(true) {
             return Ok(current);
         }
-        let mut cmd = tokio::process::Command::new(&ts);
-        cmd.args(["serve", "--https=443", "off"]).stdin(Stdio::null()).kill_on_drop(true);
-        hide_console(&mut cmd);
-        let _ = tokio::time::timeout(Duration::from_secs(10), cmd.output()).await;
+        let _ = run_tailscale(&ts, &["serve", "--https=443", "off"], Duration::from_secs(10), false).await;
         Ok(tailscale_serve_status(port, &dns).await)
     }
 }
@@ -221,5 +237,23 @@ mod tests {
         let v = parse_serve_status(none, 7777, "mac.tail1234.ts.net");
         assert_eq!(v["serving_obot"], false);
         assert_eq!(v["serving_other"], false);
+    }
+
+    #[test]
+    fn serve_status_enforces_port_boundaries() {
+        let longer_port = "https://mac.tail1234.ts.net (tailnet only)\n|-- / proxy http://127.0.0.1:77770\n";
+        let v = parse_serve_status(longer_port, 7777, "mac.tail1234.ts.net");
+        assert_eq!(v["serving_obot"], false);
+        assert_eq!(v["serving_other"], true);
+
+        let trailing_slash = "https://mac.tail1234.ts.net (tailnet only)\n|-- / proxy http://localhost:7777/\n";
+        let v = parse_serve_status(trailing_slash, 7777, "mac.tail1234.ts.net");
+        assert_eq!(v["serving_obot"], true);
+        assert_eq!(v["serving_other"], false);
+
+        let fake_host = "https://mac.tail1234.ts.net (tailnet only)\n|-- / proxy http://my-localhost:7777\n";
+        let v = parse_serve_status(fake_host, 7777, "mac.tail1234.ts.net");
+        assert_eq!(v["serving_obot"], false);
+        assert_eq!(v["serving_other"], true);
     }
 }

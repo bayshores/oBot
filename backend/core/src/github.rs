@@ -10,7 +10,7 @@
 //! first. github_clone and github_push run `git` on this computer with the token in the process
 //! environment only, so it's never written into the repository's settings.
 
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
@@ -20,10 +20,11 @@ use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::accounts::confirm;
 use crate::config::Config;
 use crate::db::Bot;
 use crate::state::Shared;
-use crate::util::{now_ms, truncate_chars};
+use crate::util::{bot_allowed, http_agent, json_str, now_ms, resolve_in_workdir, truncate_chars};
 
 const API: &str = "https://api.github.com";
 /// Private and public repos (read and write), plus seeing the user's organizations' repos.
@@ -58,13 +59,9 @@ pub fn view(c: &Connection) -> Value {
     json!({"login": c.login, "name": c.name, "bots": c.bots, "added_at": c.added_at, "needs_reconnect": c.needs_reconnect})
 }
 
-fn allowed(c: &Connection, bot_id: &str) -> bool {
-    c.bots.as_ref().map_or(true, |ids| ids.iter().any(|i| i == bot_id))
-}
-
 /// The connection this Bot may use.
 fn for_bot<'a>(cfg: &'a Config, bot_id: &str) -> Option<&'a Connection> {
-    cfg.github.as_ref().filter(|c| allowed(c, bot_id))
+    cfg.github.as_ref().filter(|c| bot_allowed(&c.bots, bot_id))
 }
 
 /// The part of a Bot's instructions about GitHub.
@@ -88,15 +85,6 @@ pub fn persona(cfg: &Config, bot_id: &str) -> String {
 
 // ------------------------------------------------------------------ HTTP
 
-fn agent() -> ureq::Agent {
-    ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(10))
-        .timeout_read(Duration::from_secs(30))
-        .timeout_write(Duration::from_secs(30))
-        .user_agent("oBot")
-        .build()
-}
-
 /// An answer from GitHub that wasn't a success: (HTTP status, GitHub's message).
 fn http_error(e: ureq::Error) -> (u16, String) {
     match e {
@@ -115,28 +103,38 @@ fn http_error(e: ureq::Error) -> (u16, String) {
     }
 }
 
+/// Run a GitHub HTTP call using the shared pooled agent, retrying connection/DNS failures.
+fn send_with_retry(make: impl Fn() -> Result<ureq::Response, Box<ureq::Error>>) -> Result<ureq::Response, (u16, String)> {
+    let mut attempt = 0;
+    loop {
+        match make() {
+            Ok(r) => return Ok(r),
+            Err(e) => match *e {
+                ureq::Error::Transport(t) if attempt < 2 && matches!(t.kind(), ureq::ErrorKind::ConnectionFailed | ureq::ErrorKind::Dns) => {
+                    attempt += 1;
+                    std::thread::sleep(Duration::from_millis(700 * attempt));
+                }
+                other => return Err(http_error(other)),
+            },
+        }
+    }
+}
+
 /// One REST call. `path` starts with "/" (relative to api.github.com).
 fn call(token: &str, method: &str, path: &str, body: Option<&Value>) -> Result<Value, (u16, String)> {
     let url = if path.starts_with("https://") { path.to_string() } else { format!("{API}{path}") };
-    let req = agent()
-        .request(method, &url)
-        .set("Authorization", &format!("Bearer {token}"))
-        .set("Accept", "application/vnd.github+json")
-        .set("X-GitHub-Api-Version", "2022-11-28");
-    let res = match body {
-        Some(b) => req.send_json(b.clone()),
-        None => req.call(),
-    };
-    match res {
-        Ok(r) => {
-            let text = r.into_string().map_err(|e| (0, e.to_string()))?;
-            if text.trim().is_empty() {
-                return Ok(Value::Null);
-            }
-            Ok(serde_json::from_str(&text).unwrap_or(Value::String(text)))
-        }
-        Err(e) => Err(http_error(e)),
-    }
+    let r = send_with_retry(|| {
+        let req = http_agent()
+            .request(method, &url)
+            .set("User-Agent", "oBot")
+            .set("Authorization", &format!("Bearer {token}"))
+            .set("Accept", "application/vnd.github+json")
+            .set("X-GitHub-Api-Version", "2022-11-28");
+        match body { Some(b) => req.send_json(b.clone()), None => req.call() }.map_err(Box::new)
+    })?;
+    let text = r.into_string().map_err(|e| (0, e.to_string()))?;
+    if text.trim().is_empty() { return Ok(Value::Null); }
+    Ok(serde_json::from_str(&text).unwrap_or(Value::String(text)))
 }
 
 /// A REST call for a Bot, with friendly errors. A 401 marks the connection as needing reconnecting.
@@ -147,14 +145,18 @@ async fn gh(st: &Shared, method: &str, path: &str, body: Option<Value>) -> Resul
     match res {
         Ok(v) => Ok(v),
         Err((401, _)) => {
-            let login = {
-                let mut cfg = st.config.write().await;
-                cfg.github.as_mut().map(|c| {
-                    c.needs_reconnect = true;
-                    c.login.clone()
+            let login = st
+                .update_config(|cfg| {
+                    Ok(cfg.github.as_mut().map(|c| {
+                        c.needs_reconnect = true;
+                        c.login.clone()
+                    }))
                 })
-            };
-            let _ = st.save_config().await;
+                .await
+                .unwrap_or_else(|e| {
+                    tracing::warn!("github: failed to save needs_reconnect: {e}");
+                    None
+                });
             let settings = st.config.read().await.settings_json();
             st.emit("settings.updated", json!({ "settings": settings }));
             tracing::warn!("github: {} needs reconnecting", login.unwrap_or_default());
@@ -181,10 +183,8 @@ async fn gh(st: &Shared, method: &str, path: &str, body: Option<Value>) -> Resul
 static WAITING: LazyLock<Mutex<Option<Arc<AtomicBool>>>> = LazyLock::new(|| Mutex::new(None));
 
 fn post_form(url: &str, form: &[(&str, &str)]) -> Result<Value, (u16, String)> {
-    match agent().post(url).set("Accept", "application/json").send_form(form) {
-        Ok(r) => r.into_json::<Value>().map_err(|e| (0, e.to_string())),
-        Err(e) => Err(http_error(e)),
-    }
+    let r = send_with_retry(|| http_agent().post(url).set("User-Agent", "oBot").set("Accept", "application/json").send_form(form).map_err(Box::new))?;
+    r.into_json::<Value>().map_err(|e| (0, e.to_string()))
 }
 
 /// Start signing in. Returns the code to show and where to enter it; the result arrives later as
@@ -272,23 +272,21 @@ async fn wait_for_user(st: Shared, client: String, device: String, mut interval:
             return;
         }
         let login = user.get("login").and_then(Value::as_str).unwrap_or("").to_string();
+        let name = user.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+        let user_id = user.get("id").and_then(Value::as_i64).unwrap_or(0);
         {
-            let mut cfg = st.config.write().await;
-            // Reconnecting the same account keeps the Bots picked for it.
-            let bots = cfg.github.as_ref().filter(|c| c.login.eq_ignore_ascii_case(&login)).and_then(|c| c.bots.clone());
-            cfg.github = Some(Connection {
-                login: login.clone(),
-                name: user.get("name").and_then(Value::as_str).unwrap_or("").to_string(),
-                user_id: user.get("id").and_then(Value::as_i64).unwrap_or(0),
-                token,
-                scopes,
-                bots,
-                added_at: now_ms(),
-                needs_reconnect: false,
-            });
+            let mut slot = WAITING.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &stop)) {
+                slot.take();
+            }
         }
-        WAITING.lock().unwrap_or_else(|e| e.into_inner()).take();
-        if let Err(e) = st.save_config().await {
+        let login_copy = login.clone();
+        if let Err(e) = st.update_config(|cfg| {
+            // Reconnecting the same account keeps the Bots picked for it.
+            let bots = cfg.github.as_ref().filter(|c| c.login.eq_ignore_ascii_case(&login_copy)).and_then(|c| c.bots.clone());
+            cfg.github = Some(Connection { login: login_copy, name, user_id, token, scopes, bots, added_at: now_ms(), needs_reconnect: false });
+            Ok(())
+        }).await {
             return fail(&st, format!("Couldn't save the connection: {e}"));
         }
         let settings = st.config.read().await.settings_json();
@@ -302,20 +300,17 @@ async fn wait_for_user(st: Shared, client: String, device: String, mut interval:
 /// Forget the connection. (The user can also remove oBot under github.com › Settings ›
 /// Applications › Authorized OAuth Apps; revoking from here would need the app's secret.)
 pub async fn remove(st: &Shared) -> Result<(), String> {
-    st.config.write().await.github = None;
-    st.save_config().await.map_err(|e| e.to_string())
+    st.update_config(|cfg| { cfg.github = None; Ok(()) }).await.map_err(|e| e.to_string())
 }
 
 pub async fn set_bots(st: &Shared, bots: Option<Vec<String>>) -> Result<(), String> {
     if bots.as_ref().is_some_and(|b| b.is_empty()) {
         return Err("Pick at least one Bot, or choose All Bots".into());
     }
-    {
-        let mut cfg = st.config.write().await;
-        let c = cfg.github.as_mut().ok_or("GitHub isn't connected")?;
-        c.bots = bots;
-    }
-    st.save_config().await.map_err(|e| e.to_string())
+    st.update_config(|cfg| {
+        cfg.github.as_mut().ok_or_else(|| anyhow::anyhow!("GitHub isn't connected"))?.bots = bots;
+        Ok(())
+    }).await.map_err(|e| e.to_string())
 }
 
 // ------------------------------------------------------------------ tools
@@ -376,10 +371,6 @@ pub fn waits_for_user(name: &str) -> bool {
     matches!(name, "github_comment" | "github_create_issue" | "github_push" | "github_api")
 }
 
-fn s(v: &Value, k: &str) -> String {
-    v.get(k).and_then(Value::as_str).unwrap_or("").trim().to_string()
-}
-
 /// "owner/name" from "owner/name", "https://github.com/owner/name(.git)(/…)" or "github.com/owner/name".
 fn repo_name(r: &str) -> Result<String, String> {
     let t = r.trim().trim_end_matches('/');
@@ -397,20 +388,21 @@ fn repo_name(r: &str) -> Result<String, String> {
 
 /// Encode each part of a path for a URL (keeping the slashes).
 fn enc_path(p: &str) -> String {
-    p.trim_matches('/').split('/').filter(|x| !x.is_empty()).map(|x| crate::accounts::enc(x)).collect::<Vec<_>>().join("/")
+    p.trim_matches('/').split('/').filter(|x| !x.is_empty()).map(crate::accounts::enc).collect::<Vec<_>>().join("/")
 }
 
 fn short_date(t: &str) -> &str {
     t.get(..10).unwrap_or(t)
 }
 
-/// A path inside the Bot's folder.
-fn in_workdir(workdir: &str, rel: &str) -> Result<PathBuf, String> {
-    let p = Path::new(rel.trim());
-    if rel.trim().is_empty() || p.is_absolute() || p.components().any(|c| !matches!(c, Component::Normal(_) | Component::CurDir)) {
-        return Err(format!("\"{rel}\" must be a folder inside yours, like github/hello-world"));
+/// Resolve a working-copy folder inside the Bot's working folder (symlink-safe).
+fn repo_dir(workdir: &str, rel: &str) -> Result<PathBuf, String> {
+    let rel = rel.trim();
+    if rel.is_empty() {
+        return Err("\"\" must be a folder inside yours, like github/hello-world".into());
     }
-    Ok(Path::new(workdir).join(p))
+    resolve_in_workdir(Path::new(workdir), rel)
+        .map_err(|_| format!("\"{rel}\" must be a folder inside yours, like github/hello-world"))
 }
 
 pub async fn tool(st: &Shared, bot: &Bot, name: &str, args: &Value) -> Result<String, String> {
@@ -426,14 +418,14 @@ pub async fn tool(st: &Shared, bot: &Bot, name: &str, args: &Value) -> Result<St
     match name {
         "github_repos" => {
             let max = args.get("max").and_then(Value::as_u64).unwrap_or(30).clamp(1, 100) as usize;
-            let q = s(args, "query").to_lowercase();
+            let q = json_str(args, "query").to_lowercase();
             let mut out = vec![];
             for page in 1..=5 {
                 let v = gh(st, "GET", &format!("/user/repos?sort=updated&per_page=100&page={page}&affiliation=owner,collaborator,organization_member"), None).await?;
                 let list = v.as_array().cloned().unwrap_or_default();
                 let n = list.len();
                 for r in list {
-                    let hay = format!("{} {}", s(&r, "full_name"), s(&r, "description")).to_lowercase();
+                    let hay = format!("{} {}", json_str(&r, "full_name"), json_str(&r, "description")).to_lowercase();
                     if q.is_empty() || hay.contains(&q) {
                         out.push(r);
                     }
@@ -450,31 +442,32 @@ pub async fn tool(st: &Shared, bot: &Bot, name: &str, args: &Value) -> Result<St
                 .take(max)
                 .map(|r| {
                     let private = if r.get("private").and_then(Value::as_bool).unwrap_or(false) { "private" } else { "public" };
-                    let desc = s(r, "description");
-                    format!("- {} ({private}, updated {}){}", s(r, "full_name"), short_date(&s(r, "updated_at")), if desc.is_empty() { String::new() } else { format!(": {}", truncate_chars(&desc, 120)) })
+                    let desc = json_str(r, "description");
+                    format!("- {} ({private}, updated {}){}", json_str(r, "full_name"), short_date(json_str(r, "updated_at")), if desc.is_empty() { String::new() } else { format!(": {}", truncate_chars(desc, 120)) })
                 })
                 .collect();
             Ok(lines.join("\n"))
         }
         "github_read" => {
-            let repo = repo_name(&s(args, "repo"))?;
-            let path = s(args, "path");
-            let mut url = format!("/repos/{repo}/contents/{}", enc_path(&path));
-            if !s(args, "ref").is_empty() {
-                url.push_str(&format!("?ref={}", crate::accounts::enc(&s(args, "ref"))));
+            let repo = repo_name(json_str(args, "repo"))?;
+            let path = json_str(args, "path");
+            let mut url = format!("/repos/{repo}/contents/{}", enc_path(path));
+            let r = json_str(args, "ref");
+            if !r.is_empty() {
+                url.push_str(&format!("?ref={}", crate::accounts::enc(r)));
             }
             let v = gh(st, "GET", &url, None).await?;
             if let Some(items) = v.as_array() {
                 let mut items = items.clone();
-                items.sort_by_key(|i| (s(i, "type") != "dir", s(i, "name").to_lowercase()));
+                items.sort_by_key(|i| (json_str(i, "type") != "dir", json_str(i, "name").to_lowercase()));
                 let lines: Vec<String> = items
                     .iter()
-                    .map(|i| if s(i, "type") == "dir" { format!("- {}/", s(i, "name")) } else { format!("- {} ({} bytes)", s(i, "name"), i.get("size").and_then(Value::as_u64).unwrap_or(0)) })
+                    .map(|i| if json_str(i, "type") == "dir" { format!("- {}/", json_str(i, "name")) } else { format!("- {} ({} bytes)", json_str(i, "name"), i.get("size").and_then(Value::as_u64).unwrap_or(0)) })
                     .collect();
                 return Ok(format!("{repo}/{}:\n{}", path.trim_matches('/'), lines.join("\n")));
             }
             let size = v.get("size").and_then(Value::as_u64).unwrap_or(0);
-            let raw = s(&v, "content").replace(['\n', '\r'], "");
+            let raw = json_str(&v, "content").replace(['\n', '\r'], "");
             if raw.is_empty() {
                 return Err(format!("{path} is too big to read this way ({size} bytes). Use github_clone and open it in your folder."));
             }
@@ -488,27 +481,14 @@ pub async fn tool(st: &Shared, bot: &Bot, name: &str, args: &Value) -> Result<St
             }
         }
         "github_issues" => {
-            let repo = repo_name(&s(args, "repo"))?;
+            let repo = repo_name(json_str(args, "repo"))?;
             let max = args.get("max").and_then(Value::as_u64).unwrap_or(20).clamp(1, 50);
-            let state = match s(args, "state").as_str() {
-                "closed" => "closed",
-                "all" => "all",
-                _ => "open",
-            };
-            let kind = s(args, "kind");
+            let state = match json_str(args, "state") { "closed" => "closed", "all" => "all", _ => "open" };
             let mut q = format!("repo:{repo}");
-            if state != "all" {
-                q.push_str(&format!(" state:{state}"));
-            }
-            match kind.as_str() {
-                "issue" => q.push_str(" is:issue"),
-                "pr" => q.push_str(" is:pr"),
-                _ => {}
-            }
-            if !s(args, "query").is_empty() {
-                q.push(' ');
-                q.push_str(&s(args, "query"));
-            }
+            if state != "all" { q.push_str(&format!(" state:{state}")); }
+            match json_str(args, "kind") { "issue" => q.push_str(" is:issue"), "pr" => q.push_str(" is:pr"), _ => {} }
+            let query = json_str(args, "query");
+            if !query.is_empty() { q.push(' '); q.push_str(query); }
             let v = gh(st, "GET", &format!("/search/issues?q={}&sort=created&order=desc&per_page={max}", crate::accounts::enc(&q)), None).await?;
             let items = v.get("items").and_then(Value::as_array).cloned().unwrap_or_default();
             if items.is_empty() {
@@ -522,17 +502,17 @@ pub async fn tool(st: &Shared, bot: &Bot, name: &str, args: &Value) -> Result<St
                     format!(
                         "- #{} {} [{what}, {}] by {} · {} · {comments} comments",
                         i.get("number").and_then(Value::as_u64).unwrap_or(0),
-                        s(i, "title"),
-                        s(i, "state"),
+                        json_str(i, "title"),
+                        json_str(i, "state"),
                         i.pointer("/user/login").and_then(Value::as_str).unwrap_or("?"),
-                        short_date(&s(i, "created_at"))
+                        short_date(json_str(i, "created_at"))
                     )
                 })
                 .collect();
             Ok(lines.join("\n"))
         }
         "github_issue" => {
-            let repo = repo_name(&s(args, "repo"))?;
+            let repo = repo_name(json_str(args, "repo"))?;
             let n = args.get("number").and_then(Value::as_u64).ok_or("Give the issue or pull request number")?;
             let i = match gh(st, "GET", &format!("/repos/{repo}/issues/{n}"), None).await {
                 Ok(i) => i,
@@ -545,49 +525,60 @@ pub async fn tool(st: &Shared, bot: &Bot, name: &str, args: &Value) -> Result<St
             let mut out = format!(
                 "{repo} #{n} [{}{}] {}\nby {} · opened {} · {}\n\n{}\n",
                 if is_pr { "PR, " } else { "" },
-                s(&i, "state"),
-                s(&i, "title"),
+                json_str(&i, "state"),
+                json_str(&i, "title"),
                 i.pointer("/user/login").and_then(Value::as_str).unwrap_or("?"),
-                short_date(&s(&i, "created_at")),
-                s(&i, "html_url"),
-                truncate_chars(&s(&i, "body"), 20_000)
+                short_date(json_str(&i, "created_at")),
+                json_str(&i, "html_url"),
+                truncate_chars(json_str(&i, "body"), 20_000)
             );
-            let comments = gh(st, "GET", &format!("/repos/{repo}/issues/{n}/comments?per_page=100"), None).await?;
+            let comments_path = format!("/repos/{repo}/issues/{n}/comments?per_page=100");
+            let (comments, pr_parts) = if is_pr {
+                let rev_path = format!("/repos/{repo}/pulls/{n}/reviews?per_page=100");
+                let note_path = format!("/repos/{repo}/pulls/{n}/comments?per_page=100");
+                let file_path = format!("/repos/{repo}/pulls/{n}/files?per_page=100");
+                let (c, r, p, f) = tokio::try_join!(
+                    gh(st, "GET", &comments_path, None),
+                    gh(st, "GET", &rev_path, None),
+                    gh(st, "GET", &note_path, None),
+                    gh(st, "GET", &file_path, None),
+                )?;
+                (c, Some((r, p, f)))
+            } else {
+                (gh(st, "GET", &comments_path, None).await?, None)
+            };
             for c in comments.as_array().cloned().unwrap_or_default() {
                 out.push_str(&format!(
                     "\n--- {} ({}):\n{}\n",
                     c.pointer("/user/login").and_then(Value::as_str).unwrap_or("?"),
-                    short_date(&s(&c, "created_at")),
-                    truncate_chars(&s(&c, "body"), 8000)
+                    short_date(json_str(&c, "created_at")),
+                    truncate_chars(json_str(&c, "body"), 8000)
                 ));
             }
-            if is_pr {
-                let reviews = gh(st, "GET", &format!("/repos/{repo}/pulls/{n}/reviews?per_page=100"), None).await?;
+            if let Some((reviews, notes, files)) = pr_parts {
                 for r in reviews.as_array().cloned().unwrap_or_default() {
-                    let body = s(&r, "body");
+                    let body = json_str(&r, "body");
                     out.push_str(&format!(
                         "\n--- review by {}: {}{}\n",
                         r.pointer("/user/login").and_then(Value::as_str).unwrap_or("?"),
-                        s(&r, "state").to_lowercase().replace('_', " "),
-                        if body.is_empty() { String::new() } else { format!("\n{}", truncate_chars(&body, 8000)) }
+                        json_str(&r, "state").to_lowercase().replace('_', " "),
+                        if body.is_empty() { String::new() } else { format!("\n{}", truncate_chars(body, 8000)) }
                     ));
                 }
-                let notes = gh(st, "GET", &format!("/repos/{repo}/pulls/{n}/comments?per_page=100"), None).await?;
                 for c in notes.as_array().cloned().unwrap_or_default() {
                     out.push_str(&format!(
                         "\n--- {} on {}:\n{}\n",
                         c.pointer("/user/login").and_then(Value::as_str).unwrap_or("?"),
-                        s(&c, "path"),
-                        truncate_chars(&s(&c, "body"), 4000)
+                        json_str(&c, "path"),
+                        truncate_chars(json_str(&c, "body"), 4000)
                     ));
                 }
-                let files = gh(st, "GET", &format!("/repos/{repo}/pulls/{n}/files?per_page=100"), None).await?;
                 let names: Vec<String> = files
                     .as_array()
                     .cloned()
                     .unwrap_or_default()
                     .iter()
-                    .map(|f| format!("- {} (+{} -{})", s(f, "filename"), f.get("additions").and_then(Value::as_u64).unwrap_or(0), f.get("deletions").and_then(Value::as_u64).unwrap_or(0)))
+                    .map(|f| format!("- {} (+{} -{})", json_str(f, "filename"), f.get("additions").and_then(Value::as_u64).unwrap_or(0), f.get("deletions").and_then(Value::as_u64).unwrap_or(0)))
                     .collect();
                 if !names.is_empty() {
                     out.push_str(&format!("\nChanged files:\n{}\n", names.join("\n")));
@@ -596,33 +587,33 @@ pub async fn tool(st: &Shared, bot: &Bot, name: &str, args: &Value) -> Result<St
             Ok(truncate_chars(&out, MAX_TEXT))
         }
         "github_comment" => {
-            let repo = repo_name(&s(args, "repo"))?;
+            let repo = repo_name(json_str(args, "repo"))?;
             let n = args.get("number").and_then(Value::as_u64).ok_or("Give the issue or pull request number")?;
-            let body = args.get("body").and_then(Value::as_str).unwrap_or("").trim().to_string();
+            let body = json_str(args, "body");
             if body.is_empty() {
                 return Err("Write the comment in \"body\"".into());
             }
             let i = gh(st, "GET", &format!("/repos/{repo}/issues/{n}"), None).await?;
-            let summary = format!("Comment on {repo} #{n} “{}” as {}:\n\n{body}", truncate_chars(&s(&i, "title"), 80), login(st).await);
+            let summary = format!("Comment on {repo} #{n} “{}” as {}:\n\n{body}", truncate_chars(json_str(&i, "title"), 80), login(st).await);
             if !approve(st, bot, "github_comment", &summary, json!({"kind": "github", "action": "comment", "repo": repo, "number": n, "body": body})).await? {
                 return Ok("The user said no, so the comment wasn't posted.".into());
             }
             let v = gh(st, "POST", &format!("/repos/{repo}/issues/{n}/comments"), Some(json!({"body": body}))).await?;
-            Ok(format!("Commented: {}", s(&v, "html_url")))
+            Ok(format!("Commented: {}", json_str(&v, "html_url")))
         }
         "github_create_issue" => {
-            let repo = repo_name(&s(args, "repo"))?;
-            let title = s(args, "title");
+            let repo = repo_name(json_str(args, "repo"))?;
+            let title = json_str(args, "title");
             if title.is_empty() {
                 return Err("Give the issue a title".into());
             }
-            let body = args.get("body").and_then(Value::as_str).unwrap_or("").trim().to_string();
+            let body = json_str(args, "body");
             let labels: Vec<String> = args.get("labels").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
             let summary = format!(
                 "Open an issue in {repo} as {}: “{title}”{}{}",
                 login(st).await,
                 if labels.is_empty() { String::new() } else { format!(" (labels: {})", labels.join(", ")) },
-                if body.is_empty() { String::new() } else { format!("\n\n{}", truncate_chars(&body, 2000)) }
+                if body.is_empty() { String::new() } else { format!("\n\n{}", truncate_chars(body, 2000)) }
             );
             if !approve(st, bot, "github_create_issue", &summary, json!({"kind": "github", "action": "create_issue", "repo": repo, "title": title})).await? {
                 return Ok("The user said no, so the issue wasn't opened.".into());
@@ -632,11 +623,11 @@ pub async fn tool(st: &Shared, bot: &Bot, name: &str, args: &Value) -> Result<St
                 b["labels"] = json!(labels);
             }
             let v = gh(st, "POST", &format!("/repos/{repo}/issues"), Some(b)).await?;
-            Ok(format!("Opened #{}: {}", v.get("number").and_then(Value::as_u64).unwrap_or(0), s(&v, "html_url")))
+            Ok(format!("Opened #{}: {}", v.get("number").and_then(Value::as_u64).unwrap_or(0), json_str(&v, "html_url")))
         }
         "github_api" => {
-            let method = s(args, "method").to_uppercase();
-            let path = s(args, "path");
+            let method = json_str(args, "method").to_uppercase();
+            let path = json_str(args, "path");
             if !path.starts_with('/') || path.contains("://") {
                 return Err("\"path\" must start with /, like /repos/octocat/hello-world/pulls".into());
             }
@@ -651,7 +642,7 @@ pub async fn tool(st: &Shared, bot: &Bot, name: &str, args: &Value) -> Result<St
                     return Ok(format!("The user said no, so {method} {path} wasn't sent."));
                 }
             }
-            let v = gh(st, &method, &path, body).await?;
+            let v = gh(st, &method, path, body).await?;
             let text = if v.is_null() { "Done (no content).".to_string() } else { serde_json::to_string_pretty(&v).unwrap_or_default() };
             Ok(truncate_chars(&text, MAX_TEXT))
         }
@@ -673,12 +664,12 @@ async fn issue_from_search(st: &Shared, repo: &str, n: u64, blocked: &str) -> Re
                 &format!(
                     "{repo} #{n} [{}{}] {}\nby {} · opened {} · {}\n\n{}\n\n({})",
                     if i.get("pull_request").is_some() { "PR, " } else { "" },
-                    s(i, "state"),
-                    s(i, "title"),
+                    json_str(i, "state"),
+                    json_str(i, "title"),
                     i.pointer("/user/login").and_then(Value::as_str).unwrap_or("?"),
-                    short_date(&s(i, "created_at")),
-                    s(i, "html_url"),
-                    truncate_chars(&s(i, "body"), 20_000),
+                    short_date(json_str(i, "created_at")),
+                    json_str(i, "html_url"),
+                    truncate_chars(json_str(i, "body"), 20_000),
                     if comments == 0 {
                         "No comments.".to_string()
                     } else {
@@ -700,7 +691,7 @@ async fn login(st: &Shared) -> String {
 }
 
 async fn approve(st: &Shared, bot: &Bot, tool: &str, summary: &str, input: Value) -> Result<bool, String> {
-    crate::api::ask_approval(st, &bot.id, &format!("mcp__obot__{tool}"), summary, &input, "", "", None).await.map_err(|e| e.to_string())
+    confirm(st, bot, tool, summary, input, "").await
 }
 
 // ------------------------------------------------------------------ git
@@ -769,14 +760,14 @@ async fn origin_repo(st: &Shared, dir: &Path) -> Result<String, String> {
 }
 
 async fn clone(st: &Shared, bot: &Bot, args: &Value) -> Result<String, String> {
-    let repo = repo_name(&s(args, "repo"))?;
+    let repo = repo_name(json_str(args, "repo"))?;
     let name = repo.split('/').nth(1).unwrap_or("repo").to_string();
-    let to = match s(args, "to") {
-        t if t.is_empty() => format!("github/{name}"),
-        t => t,
+    let to = match json_str(args, "to") {
+        "" => format!("github/{name}"),
+        t => t.to_string(),
     };
-    let dir = in_workdir(&bot.workdir, &to)?;
-    let branch = s(args, "ref");
+    let dir = repo_dir(&bot.workdir, &to)?;
+    let branch = json_str(args, "ref");
     if dir.join(".git").exists() {
         let have = origin_repo(st, &dir).await?;
         if !have.eq_ignore_ascii_case(&repo) {
@@ -785,7 +776,7 @@ async fn clone(st: &Shared, bot: &Bot, args: &Value) -> Result<String, String> {
         credit_user(st, &dir).await?;
         git(st, &dir, &["fetch", "--prune", "origin"]).await?;
         if !branch.is_empty() {
-            git(st, &dir, &["checkout", &branch]).await?;
+            git(st, &dir, &["checkout", branch]).await?;
         }
         return match git(st, &dir, &["pull", "--ff-only"]).await {
             Ok(t) => Ok(format!("Updated {to} ({}).", if t.contains("Already up to date") { "it was already up to date" } else { "pulled the newest commits" })),
@@ -801,7 +792,7 @@ async fn clone(st: &Shared, bot: &Bot, args: &Value) -> Result<String, String> {
     let target = dir.to_string_lossy().into_owned();
     let mut a = vec!["clone", "--quiet"];
     if !branch.is_empty() {
-        a.extend(["--branch", branch.as_str()]);
+        a.extend(["--branch", branch]);
     }
     a.extend([url.as_str(), target.as_str()]);
     git(st, &parent, &a).await?;
@@ -811,16 +802,16 @@ async fn clone(st: &Shared, bot: &Bot, args: &Value) -> Result<String, String> {
 }
 
 async fn push(st: &Shared, bot: &Bot, args: &Value) -> Result<String, String> {
-    let rel = s(args, "path");
-    let dir = in_workdir(&bot.workdir, &rel)?;
+    let rel = json_str(args, "path");
+    let dir = repo_dir(&bot.workdir, rel)?;
     if !dir.join(".git").exists() {
         return Err(format!("{rel} isn't a working copy. Use github_clone first."));
     }
     let repo = origin_repo(st, &dir).await?;
     let current = git(st, &dir, &["rev-parse", "--abbrev-ref", "HEAD"]).await?;
-    let branch = match s(args, "branch") {
-        b if b.is_empty() => current.clone(),
-        b => b,
+    let branch = match json_str(args, "branch") {
+        "" => current.clone(),
+        b => b.to_string(),
     };
     if branch == "HEAD" {
         return Err("The working copy isn't on a branch. Check out a branch first.".into());
@@ -866,21 +857,36 @@ mod tests {
     }
 
     #[test]
-    fn paths() {
+    fn paths_block_traversal_and_symlinks() {
         assert_eq!(enc_path("/docs/My File.md"), "docs/My%20File.md");
         assert_eq!(enc_path(""), "");
-        assert!(in_workdir("/bots/a", "../x").is_err());
-        assert!(in_workdir("/bots/a", "").is_err());
-        assert_eq!(in_workdir("/bots/a", "github/x").unwrap(), PathBuf::from("/bots/a/github/x"));
+
+        let base = std::env::temp_dir().join(format!("obot-gh-jail-{}", crate::util::new_id()));
+        let work = base.join("work");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let w = work.to_str().unwrap();
+
+        assert!(repo_dir(w, "../outside").is_err());
+        assert!(repo_dir(w, "").is_err());
+        assert!(repo_dir(w, "github/x").unwrap().ends_with("github/x"));
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, work.join("escape")).unwrap();
+            assert!(repo_dir(w, "escape/repo").is_err());
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
     fn who_can_use_it() {
         let mut c = Connection { login: "pat".into(), ..Default::default() };
-        assert!(allowed(&c, "b1"));
+        assert!(bot_allowed(&c.bots, "b1"));
         c.bots = Some(vec!["b2".into()]);
-        assert!(!allowed(&c, "b1"));
-        assert!(allowed(&c, "b2"));
+        assert!(!bot_allowed(&c.bots, "b1"));
+        assert!(bot_allowed(&c.bots, "b2"));
         assert!(!view(&c).to_string().contains("token\":\"x"));
     }
 }

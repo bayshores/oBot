@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 
 use crate::db::{Bot, Message};
 use crate::state::Shared;
-use crate::util::{new_id, now_ms, preview, truncate_chars};
+use crate::util::{json_str, new_id, now_ms, preview, truncate_chars};
 
 /// At most this many messages between the same two Bots in `WINDOW_MS`, so they can't loop.
 const MAX_IN_WINDOW: usize = 4;
@@ -39,9 +39,38 @@ fn post(st: &Shared, bot_id: &str, text: &str, meta: Value, sender: bool) {
     st.emit_message(true, &m);
 }
 
+/// Count relay messages exchanged between `me` and `other` in the last `WINDOW_MS`, checking both
+/// `me`'s routed chat (including a group chat when `me` is taking a turn there) and `me`'s own chat.
+fn recent_relay_count(st: &Shared, me_id: &str, other_id: &str, since: i64) -> usize {
+    let (chat, speaker) = st.chat_of(me_id);
+    let matches_pair = |m: &Message, require_speaker: bool| {
+        m.role == "relay"
+            && m.created_at >= since
+            && m.meta.get("bot_id").and_then(Value::as_str) == Some(other_id)
+            && (!require_speaker || m.meta.get("speaker").and_then(Value::as_str) == Some(me_id))
+    };
+    let mut total = st
+        .db
+        .list_messages(&chat, None, 200)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|m| matches_pair(m, speaker.is_some()))
+        .count();
+    if chat != me_id {
+        total += st
+            .db
+            .list_messages(me_id, None, 200)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|m| matches_pair(m, false))
+            .count();
+    }
+    total
+}
+
 pub async fn tool(st: &Shared, me: &Bot, args: &Value) -> Result<String, String> {
-    let key = args.get("bot").and_then(Value::as_str).unwrap_or("").trim().to_string();
-    let text = args.get("message").and_then(Value::as_str).unwrap_or("").trim().to_string();
+    let key = json_str(args, "bot").to_string();
+    let text = json_str(args, "message").to_string();
     if text.is_empty() {
         return Err("Write the message (\"message\")".into());
     }
@@ -53,14 +82,7 @@ pub async fn tool(st: &Shared, me: &Bot, args: &Value) -> Result<String, String>
         return Err("That's you. Pick another Bot (see list_bots).".into());
     }
     // Two Bots passing things back and forth: stop and leave it to the user.
-    let since = now_ms() - WINDOW_MS;
-    let recent = st
-        .db
-        .list_messages(&me.id, None, 200)
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|m| m.role == "relay" && m.created_at >= since && m.meta.get("bot_id").and_then(Value::as_str) == Some(to.id.as_str()))
-        .count();
+    let recent = recent_relay_count(st, &me.id, &to.id, now_ms() - WINDOW_MS);
     if recent >= MAX_IN_WINDOW {
         return Err(format!("You and {} have already sent each other {recent} messages in the last 10 minutes. Stop here and tell the user where things stand instead.", to.name));
     }
@@ -106,4 +128,44 @@ pub fn persona(st: &Shared, me: &Bot) -> String {
          Bot that sent it.\n",
     );
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn group_chat_enforces_anti_loop_window() {
+        let dir = std::env::temp_dir().join(format!("obot-relay-{}", new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let st = crate::state::test_state(&dir);
+        let cfg = crate::config::Config { workspace_root: dir.join("bots").to_string_lossy().into(), ..Default::default() };
+        let a = crate::bots::build(&st.db, &cfg, &crate::bots::NewBot { name: "Alpha".into(), ..Default::default() }).unwrap();
+        let b = crate::bots::build(&st.db, &cfg, &crate::bots::NewBot { name: "Beta".into(), ..Default::default() }).unwrap();
+        st.db.upsert_bot(&a).unwrap();
+        st.db.upsert_bot(&b).unwrap();
+        let mut group = a.clone();
+        group.id = new_id();
+        group.kind = "group".into();
+        group.name = "Team".into();
+        group.members = vec![a.id.clone(), b.id.clone()];
+        st.db.upsert_bot(&group).unwrap();
+
+        // Alpha is currently taking a turn inside `group`, so sender copies route to `group.id`.
+        st.group_turns.lock().unwrap().insert(a.id.clone(), group.id.clone());
+        for i in 0..MAX_IN_WINDOW {
+            post(&st, &a.id, &format!("msg {i}"), json!({"direction": "to", "bot_id": b.id, "name": b.name}), true);
+        }
+        // Messages were routed to `group.id`, not `a.id`, yet anti-loop still stops the next send.
+        assert_eq!(st.db.list_messages(&a.id, None, 20).unwrap().len(), 0);
+        let err = tool(&st, &a, &json!({"bot": "Beta", "message": "one too many"})).await.unwrap_err();
+        assert!(err.contains("already sent each other"), "unexpected error: {err}");
+
+        // Another bot in the same group (not Alpha) is not blocked by Alpha's relay count.
+        let c = crate::bots::build(&st.db, &cfg, &crate::bots::NewBot { name: "Gamma".into(), ..Default::default() }).unwrap();
+        st.group_turns.lock().unwrap().insert(c.id.clone(), group.id.clone());
+        assert_eq!(recent_relay_count(&st, &c.id, &b.id, now_ms() - WINDOW_MS), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -5,15 +5,15 @@
 //! files there. Moving to the trash and sharing ask the user first; everything else is undoable in
 //! Drive.
 
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde_json::{json, Value};
 
-use crate::accounts::{api, api_raw, enc, has_drive, Account};
+use crate::accounts::{api, api_raw, confirm, enc, has_drive, Account};
 use crate::db::Bot;
 use crate::state::Shared;
-use crate::util::truncate_chars;
+use crate::util::{json_str, resolve_bot_path, resolve_in_workdir, safe_filename, truncate_chars, unique_path};
 
 const API: &str = "https://www.googleapis.com/drive/v3/files";
 const UPLOAD: &str = "https://www.googleapis.com/upload/drive/v3/files";
@@ -99,15 +99,11 @@ fn share_permission(with: &str, role: &str) -> Result<(Value, String), String> {
         // allowFileDiscovery false: only people with the link, it doesn't show up in searches.
         return Ok((json!({"type": "anyone", "role": role, "allowFileDiscovery": false}), format!("anyone with the link can {can}")));
     }
-    let ok = with.split_once('@').map_or(false, |(u, d)| !u.is_empty() && d.contains('.') && !with.contains(char::is_whitespace));
+    let ok = with.split_once('@').is_some_and(|(u, d)| !u.is_empty() && d.contains('.') && !with.contains(char::is_whitespace));
     if !ok {
         return Err("\"with\" must be \"anyone\" or an email address".into());
     }
     Ok((json!({"type": "user", "role": role, "emailAddress": with}), format!("{with} can {can}")))
-}
-
-fn s(v: &Value, k: &str) -> String {
-    v.get(k).and_then(Value::as_str).unwrap_or("").trim().to_string()
 }
 
 /// A Drive search string: 'it''s' -> 'it\'s'.
@@ -121,7 +117,7 @@ fn choose(st_cfg: &crate::config::Config, bot: &Bot, args: &Value) -> Result<Acc
     if google.is_empty() {
         return Err("No Google account is connected for you. The user can connect one in Settings › Connections (and pick you there).".into());
     }
-    let want = s(args, "account");
+    let want = json_str(args, "account");
     let pick = if want.is_empty() {
         let with_drive: Vec<&&Account> = google.iter().filter(|a| has_drive(a)).collect();
         match with_drive.len() {
@@ -142,7 +138,7 @@ fn choose(st_cfg: &crate::config::Config, bot: &Bot, args: &Value) -> Result<Acc
     } else {
         google
             .iter()
-            .find(|a| a.email.eq_ignore_ascii_case(&want) || a.id == want)
+            .find(|a| a.email.eq_ignore_ascii_case(want) || a.id == want)
             .map(|a| (*a).clone())
             .ok_or_else(|| format!("{want} isn't one of your Google accounts"))?
     };
@@ -159,7 +155,7 @@ fn missing(email: &str) -> String {
 }
 
 fn size_text(v: &Value) -> String {
-    let n: u64 = s(v, "size").parse().unwrap_or(0);
+    let n: u64 = json_str(v, "size").parse().unwrap_or(0);
     match n {
         0 => String::new(),
         n if n < 1024 * 1024 => format!(" · {} KB", n / 1024 + 1),
@@ -182,10 +178,10 @@ fn kind_text(mime: &str) -> &str {
 }
 
 fn line(f: &Value) -> String {
-    let mime = s(f, "mimeType");
-    let modified = s(f, "modifiedTime");
+    let mime = json_str(f, "mimeType");
+    let modified = json_str(f, "modifiedTime");
     let modified = modified.get(..10).unwrap_or("");
-    format!("- {}{} · {}{} · modified {modified} · id {}", s(f, "name"), if mime == FOLDER { "/" } else { "" }, kind_text(&mime), size_text(f), s(f, "id"))
+    format!("- {}{} · {}{} · modified {modified} · id {}", json_str(f, "name"), if mime == FOLDER { "/" } else { "" }, kind_text(mime), size_text(f), json_str(f, "id"))
 }
 
 /// All results of a files.list query (up to `max`).
@@ -202,7 +198,7 @@ async fn list_files(st: &Shared, a: &Account, q: &str, order: &str, max: usize) 
         }
         let v = api(st, a, "GET", &url, &[], None).await?;
         out.extend(v.get("files").and_then(Value::as_array).cloned().unwrap_or_default());
-        page = s(&v, "nextPageToken");
+        page = json_str(&v, "nextPageToken").to_string();
         if page.is_empty() {
             break;
         }
@@ -223,7 +219,7 @@ async fn get_file(st: &Shared, a: &Account, id: &str) -> Result<Value, String> {
 async fn child_folder(st: &Shared, a: &Account, parent: &str, name: &str) -> Result<Option<Value>, String> {
     let q = format!("{} in parents and mimeType = '{FOLDER}' and trashed = false", quoted(parent));
     let kids = list_files(st, a, &q, "name", 1000).await?;
-    Ok(kids.iter().find(|k| s(k, "name") == name).or_else(|| kids.iter().find(|k| s(k, "name").eq_ignore_ascii_case(name))).cloned())
+    Ok(kids.iter().find(|k| json_str(k, "name") == name).or_else(|| kids.iter().find(|k| json_str(k, "name").eq_ignore_ascii_case(name))).cloned())
 }
 
 fn parts(path: &str) -> Vec<String> {
@@ -243,17 +239,17 @@ async fn folder(st: &Shared, a: &Account, f: &str) -> Result<(String, String), S
     }
     if looks_like_id(path) {
         if let Ok(v) = get_file(st, a, path).await {
-            if s(&v, "mimeType") != FOLDER {
-                return Err(format!("{} is a file, not a folder", s(&v, "name")));
+            if json_str(&v, "mimeType") != FOLDER {
+                return Err(format!("{} is a file, not a folder", json_str(&v, "name")));
             }
-            return Ok((s(&v, "id"), s(&v, "name")));
+            return Ok((json_str(&v, "id").to_string(), json_str(&v, "name").to_string()));
         }
     }
     let mut id = "root".to_string();
     let mut walked = vec![];
     for p in parts(path) {
         match child_folder(st, a, &id, &p).await? {
-            Some(k) => id = s(&k, "id"),
+            Some(k) => id = json_str(&k, "id").to_string(),
             None => {
                 let at = if walked.is_empty() { "My Drive".to_string() } else { walked.join("/") };
                 return Err(format!("There's no folder \"{p}\" in {at}. Use drive_list to look, or drive_create_folder."));
@@ -264,19 +260,16 @@ async fn folder(st: &Shared, a: &Account, f: &str) -> Result<(String, String), S
     Ok((id, walked.join("/")))
 }
 
-/// A path inside the Bot's folder.
-fn in_workdir(workdir: &str, rel: &str) -> Result<PathBuf, String> {
-    let p = Path::new(rel);
-    if p.is_absolute() || p.components().any(|c| !matches!(c, Component::Normal(_) | Component::CurDir)) {
-        return Err("\"to\" must be a path inside your folder, like drive/notes.pdf".into());
+/// Resolve a download destination inside the Bot's working folder (symlink-safe).
+fn download_dest(workdir: &Path, to: &str, fname: &str) -> Result<PathBuf, String> {
+    if !to.is_empty() {
+        resolve_in_workdir(workdir, to)
+            .map_err(|_| "\"to\" must be a path inside your folder, like drive/notes.pdf".into())
+    } else {
+        let dir = resolve_in_workdir(workdir, "drive")
+            .map_err(|_| "drive folder escapes your working folder".to_string())?;
+        Ok(unique_path(&dir, fname))
     }
-    Ok(Path::new(workdir).join(p))
-}
-
-fn safe_name(n: &str) -> String {
-    let t: String = n.chars().map(|c| if c.is_control() || "/\\:*?\"<>|".contains(c) { '_' } else { c }).collect();
-    let t = t.trim().trim_start_matches('.').to_string();
-    if t.is_empty() { "file".into() } else { truncate_chars(&t, 150) }
 }
 
 /// Google Docs/Sheets/Slides can't be downloaded as they are: (export type, file extension).
@@ -303,13 +296,14 @@ pub async fn tool(st: &Shared, bot: &Bot, name: &str, args: &Value) -> Result<St
     match name {
         "drive_search" => {
             let mut q = vec!["trashed = false".to_string()];
-            let words = s(args, "query");
+            let words = json_str(args, "query");
             if !words.is_empty() {
-                q.push(format!("(name contains {0} or fullText contains {0})", quoted(&words)));
+                q.push(format!("(name contains {0} or fullText contains {0})", quoted(words)));
             }
             let mut place = String::new();
-            if !s(args, "folder").is_empty() {
-                let (id, n) = folder(st, &a, &s(args, "folder")).await?;
+            let folder_arg = json_str(args, "folder");
+            if !folder_arg.is_empty() {
+                let (id, n) = folder(st, &a, folder_arg).await?;
                 q.push(format!("{} in parents", quoted(&id)));
                 place = format!(" in {n}");
             }
@@ -327,7 +321,7 @@ pub async fn tool(st: &Shared, bot: &Bot, name: &str, args: &Value) -> Result<St
             Ok(format!("{} result(s){place}:\n{}", files.len(), files.iter().map(line).collect::<Vec<_>>().join("\n")))
         }
         "drive_list" => {
-            let (id, n) = folder(st, &a, &s(args, "folder")).await?;
+            let (id, n) = folder(st, &a, json_str(args, "folder")).await?;
             let q = format!("{} in parents and trashed = false", quoted(&id));
             let files = list_files(st, &a, &q, "folder,name", 500).await?;
             if files.is_empty() {
@@ -337,49 +331,36 @@ pub async fn tool(st: &Shared, bot: &Bot, name: &str, args: &Value) -> Result<St
             Ok(format!("{n}: {} item(s){more}\n{}", files.len(), files.iter().map(line).collect::<Vec<_>>().join("\n")))
         }
         "drive_download" => {
-            let mut f = get_file(st, &a, &s(args, "id")).await?;
-            if s(&f, "mimeType") == SHORTCUT {
+            let mut f = get_file(st, &a, json_str(args, "id")).await?;
+            if json_str(&f, "mimeType") == SHORTCUT {
                 let target = f.pointer("/shortcutDetails/targetId").and_then(Value::as_str).unwrap_or("").to_string();
                 f = get_file(st, &a, &target).await?;
             }
-            let mime = s(&f, "mimeType");
+            let mime = json_str(&f, "mimeType");
             if mime == FOLDER {
                 return Err("That's a folder. Use drive_list, then download its files one by one.".into());
             }
-            let id = s(&f, "id");
-            let mut fname = safe_name(&s(&f, "name"));
+            let id = json_str(&f, "id");
+            let mut fname = safe_filename(json_str(&f, "name"));
             let url = if mime.starts_with("application/vnd.google-apps.") {
-                let (ty, ext) = export_type(&mime, &s(args, "format"))?;
+                let (ty, ext) = export_type(mime, json_str(args, "format"))?;
                 if !fname.to_lowercase().ends_with(&format!(".{ext}")) {
                     fname = format!("{fname}.{ext}");
                 }
-                format!("{API}/{}/export?mimeType={}", enc(&id), enc(ty))
+                format!("{API}/{}/export?mimeType={}", enc(id), enc(ty))
             } else {
-                format!("{API}/{}?alt=media&supportsAllDrives=true", enc(&id))
+                format!("{API}/{}?alt=media&supportsAllDrives=true", enc(id))
             };
-            let dest = match s(args, "to") {
-                t if !t.is_empty() => in_workdir(&bot.workdir, &t)?,
-                _ => {
-                    let dir = Path::new(&bot.workdir).join("drive");
-                    let mut p = dir.join(&fname);
-                    let mut n = 2;
-                    while p.exists() {
-                        p = dir.join(format!("{n}-{fname}"));
-                        n += 1;
-                    }
-                    p
-                }
-            };
+            let dest = download_dest(Path::new(&bot.workdir), json_str(args, "to"), &fname)?;
             let (bytes, _) = api_raw(st, &a, "GET", &url, &[], None, MAX_BYTES).await?;
             if let Some(dir) = dest.parent() {
                 std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
             }
             std::fs::write(&dest, &bytes).map_err(|e| e.to_string())?;
-            Ok(format!("Saved {} ({} KB) to {}", s(&f, "name"), bytes.len() / 1024 + 1, dest.display()))
+            Ok(format!("Saved {} ({} KB) to {}", json_str(&f, "name"), bytes.len() / 1024 + 1, dest.display()))
         }
         "drive_upload" => {
-            let path = s(args, "path");
-            let local = if Path::new(&path).is_absolute() { PathBuf::from(&path) } else { Path::new(&bot.workdir).join(&path) };
+            let local = resolve_bot_path(Path::new(&bot.workdir), json_str(args, "path"));
             let meta = std::fs::metadata(&local).map_err(|_| format!("There's no file at {}", local.display()))?;
             if !meta.is_file() {
                 return Err(format!("{} is a folder; upload one file at a time (or zip it first)", local.display()));
@@ -387,18 +368,18 @@ pub async fn tool(st: &Shared, bot: &Bot, name: &str, args: &Value) -> Result<St
             if meta.len() > MAX_BYTES {
                 return Err("That file is over 100 MB, too big to upload".into());
             }
-            let dname = match s(args, "name") {
-                n if !n.is_empty() => n,
+            let dname = match json_str(args, "name") {
+                n if !n.is_empty() => n.to_string(),
                 _ => local.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "file".into()),
             };
-            let (fid, fname) = folder(st, &a, &s(args, "folder")).await?;
+            let (fid, fname) = folder(st, &a, json_str(args, "folder")).await?;
             let q = format!("{} in parents and name = {} and trashed = false and mimeType != '{FOLDER}'", quoted(&fid), quoted(&dname));
             let existing = list_files(st, &a, &q, "", 1).await?.into_iter().next();
             let replace = args.get("replace").and_then(Value::as_bool).unwrap_or(false);
             if let (Some(e), false) = (&existing, replace) {
                 return Err(format!(
                     "{fname} already has a file named {dname} (id {}). Pass replace: true to update it, or pick another name.",
-                    s(e, "id")
+                    json_str(e, "id")
                 ));
             }
             let ctype = mime_guess::from_path(&local).first_or_octet_stream().to_string();
@@ -407,7 +388,7 @@ pub async fn tool(st: &Shared, bot: &Bot, name: &str, args: &Value) -> Result<St
             let hs = [("Content-Type", "application/json; charset=UTF-8"), ("X-Upload-Content-Type", ctype.as_str()), ("X-Upload-Content-Length", len.as_str())];
             // A resumable upload: first say what's coming, then send the bytes to the address Drive gives back.
             let (start_url, method, meta_body) = match &existing {
-                Some(e) => (format!("{UPLOAD}/{}?uploadType=resumable&supportsAllDrives=true", enc(&s(e, "id"))), "PATCH", json!({})),
+                Some(e) => (format!("{UPLOAD}/{}?uploadType=resumable&supportsAllDrives=true", enc(json_str(e, "id"))), "PATCH", json!({})),
                 None => (format!("{UPLOAD}?uploadType=resumable&supportsAllDrives=true"), "POST", json!({"name": dname, "parents": [fid]})),
             };
             let meta_bytes = Arc::new(meta_body.to_string().into_bytes());
@@ -416,21 +397,21 @@ pub async fn tool(st: &Shared, bot: &Bot, name: &str, args: &Value) -> Result<St
             let (out, _) = api_raw(st, &a, "PUT", &location, &[("Content-Type", ctype.as_str())], Some(bytes), 1024 * 1024).await?;
             let v: Value = serde_json::from_slice(&out).unwrap_or(Value::Null);
             let verb = if existing.is_some() { "Updated" } else { "Uploaded" };
-            Ok(format!("{verb} {dname} in {fname} (id {}).", s(&v, "id")))
+            Ok(format!("{verb} {dname} in {fname} (id {}).", json_str(&v, "id")))
         }
         "drive_create_folder" => {
-            let (mut id, mut at) = folder(st, &a, &s(args, "parent")).await?;
-            let ps = parts(&s(args, "path"));
+            let (mut id, mut at) = folder(st, &a, json_str(args, "parent")).await?;
+            let ps = parts(json_str(args, "path"));
             if ps.is_empty() {
                 return Err("Give the folder's name or path".into());
             }
             let mut made = vec![];
             for p in ps {
                 match child_folder(st, &a, &id, &p).await? {
-                    Some(k) => id = s(&k, "id"),
+                    Some(k) => id = json_str(&k, "id").to_string(),
                     None => {
                         let v = api(st, &a, "POST", &format!("{API}?fields=id&supportsAllDrives=true"), &[], Some(json!({"name": p, "mimeType": FOLDER, "parents": [id]}))).await?;
-                        id = s(&v, "id");
+                        id = json_str(&v, "id").to_string();
                         made.push(p.clone());
                     }
                 }
@@ -442,13 +423,14 @@ pub async fn tool(st: &Shared, bot: &Bot, name: &str, args: &Value) -> Result<St
             Ok(format!("Made {at} (id {id})."))
         }
         "drive_move" => {
-            let f = get_file(st, &a, &s(args, "id")).await?;
-            let id = s(&f, "id");
-            let new_name = s(args, "name");
-            let mut url = format!("{API}/{}?fields={FIELDS}&supportsAllDrives=true", enc(&id));
+            let f = get_file(st, &a, json_str(args, "id")).await?;
+            let id = json_str(&f, "id");
+            let new_name = json_str(args, "name");
+            let mut url = format!("{API}/{}?fields={FIELDS}&supportsAllDrives=true", enc(id));
             let mut to = String::new();
-            if !s(args, "folder").is_empty() {
-                let (fid, fname) = folder(st, &a, &s(args, "folder")).await?;
+            let folder_arg = json_str(args, "folder");
+            if !folder_arg.is_empty() {
+                let (fid, fname) = folder(st, &a, folder_arg).await?;
                 if fid == id {
                     return Err("A folder can't go inside itself".into());
                 }
@@ -464,55 +446,51 @@ pub async fn tool(st: &Shared, bot: &Bot, name: &str, args: &Value) -> Result<St
             }
             let body = if new_name.is_empty() { json!({}) } else { json!({"name": new_name}) };
             let v = api(st, &a, "PATCH", &url, &[], Some(body)).await?;
-            let renamed = if new_name.is_empty() { String::new() } else { format!(" as {}", s(&v, "name")) };
-            Ok(format!("Moved {}{to}{renamed}.", s(&f, "name")))
+            let renamed = if new_name.is_empty() { String::new() } else { format!(" as {}", json_str(&v, "name")) };
+            Ok(format!("Moved {}{to}{renamed}.", json_str(&f, "name")))
         }
         "drive_copy" => {
-            let f = get_file(st, &a, &s(args, "id")).await?;
-            if s(&f, "mimeType") == FOLDER {
+            let f = get_file(st, &a, json_str(args, "id")).await?;
+            if json_str(&f, "mimeType") == FOLDER {
                 return Err("Folders can't be copied. Make a folder with drive_create_folder and copy the files into it.".into());
             }
-            let (fid, fname) = folder(st, &a, &s(args, "folder")).await?;
-            let name = match s(args, "name") {
+            let (fid, fname) = folder(st, &a, json_str(args, "folder")).await?;
+            let name = match json_str(args, "name") {
                 n if !n.is_empty() => n,
-                _ => s(&f, "name"),
+                _ => json_str(&f, "name"),
             };
-            let v = api(st, &a, "POST", &format!("{API}/{}/copy?fields={FIELDS}&supportsAllDrives=true", enc(&s(&f, "id"))), &[], Some(json!({"name": name, "parents": [fid]}))).await?;
-            Ok(format!("Copied {} to {fname} as {} (id {}).", s(&f, "name"), s(&v, "name"), s(&v, "id")))
+            let v = api(st, &a, "POST", &format!("{API}/{}/copy?fields={FIELDS}&supportsAllDrives=true", enc(json_str(&f, "id"))), &[], Some(json!({"name": name, "parents": [fid]}))).await?;
+            Ok(format!("Copied {} to {fname} as {} (id {}).", json_str(&f, "name"), json_str(&v, "name"), json_str(&v, "id")))
         }
         "drive_share" => {
-            let f = get_file(st, &a, &s(args, "id")).await?;
-            let (perm, who) = share_permission(&s(args, "with"), &s(args, "role"))?;
-            let what = if s(&f, "mimeType") == FOLDER { "folder" } else { "file" };
-            let summary = format!("Share the {what} “{}” in {}'s Google Drive: {who}", s(&f, "name"), a.email);
-            let note = s(args, "message");
-            let input = json!({"kind": "drive", "action": "share", "account": a.email, "name": s(&f, "name"), "id": s(&f, "id"), "with": s(args, "with"), "message": note});
-            let ok = crate::api::ask_approval(st, &bot.id, "mcp__obot__drive_share", &summary, &input, "", "", None)
-                .await
-                .map_err(|e| e.to_string())?;
+            let f = get_file(st, &a, json_str(args, "id")).await?;
+            let (perm, who) = share_permission(json_str(args, "with"), json_str(args, "role"))?;
+            let what = if json_str(&f, "mimeType") == FOLDER { "folder" } else { "file" };
+            let summary = format!("Share the {what} “{}” in {}'s Google Drive: {who}", json_str(&f, "name"), a.email);
+            let note = json_str(args, "message");
+            let input = json!({"kind": "drive", "action": "share", "account": a.email, "name": json_str(&f, "name"), "id": json_str(&f, "id"), "with": json_str(args, "with"), "message": note});
+            let ok = confirm(st, bot, "drive_share", &summary, input, "").await?;
             if !ok {
-                return Ok(format!("The user said no, so {} was not shared.", s(&f, "name")));
+                return Ok(format!("The user said no, so {} was not shared.", json_str(&f, "name")));
             }
-            let mut url = format!("{API}/{}/permissions?supportsAllDrives=true", enc(&s(&f, "id")));
+            let mut url = format!("{API}/{}/permissions?supportsAllDrives=true", enc(json_str(&f, "id")));
             if perm["type"] == "user" && !note.is_empty() {
-                url.push_str(&format!("&emailMessage={}", enc(&truncate_chars(&note, 1000))));
+                url.push_str(&format!("&emailMessage={}", enc(&truncate_chars(note, 1000))));
             }
             api(st, &a, "POST", &url, &[], Some(perm)).await?;
-            Ok(format!("Shared {} ({who}). Link: {}", s(&f, "name"), s(&f, "webViewLink")))
+            Ok(format!("Shared {} ({who}). Link: {}", json_str(&f, "name"), json_str(&f, "webViewLink")))
         }
         "drive_trash" => {
-            let f = get_file(st, &a, &s(args, "id")).await?;
-            let what = if s(&f, "mimeType") == FOLDER { "folder" } else { "file" };
-            let summary = format!("Move the {what} “{}” in {}'s Google Drive to the trash", s(&f, "name"), a.email);
-            let input = json!({"kind": "drive", "action": "trash", "account": a.email, "name": s(&f, "name"), "id": s(&f, "id")});
-            let ok = crate::api::ask_approval(st, &bot.id, "mcp__obot__drive_trash", &summary, &input, "", "", None)
-                .await
-                .map_err(|e| e.to_string())?;
+            let f = get_file(st, &a, json_str(args, "id")).await?;
+            let what = if json_str(&f, "mimeType") == FOLDER { "folder" } else { "file" };
+            let summary = format!("Move the {what} “{}” in {}'s Google Drive to the trash", json_str(&f, "name"), a.email);
+            let input = json!({"kind": "drive", "action": "trash", "account": a.email, "name": json_str(&f, "name"), "id": json_str(&f, "id")});
+            let ok = confirm(st, bot, "drive_trash", &summary, input, "").await?;
             if !ok {
-                return Ok(format!("The user said no, so {} was not moved to the trash.", s(&f, "name")));
+                return Ok(format!("The user said no, so {} was not moved to the trash.", json_str(&f, "name")));
             }
-            api(st, &a, "PATCH", &format!("{API}/{}?supportsAllDrives=true", enc(&s(&f, "id"))), &[], Some(json!({"trashed": true}))).await?;
-            Ok(format!("Moved {} to the trash (it can be restored from Drive's trash for 30 days).", s(&f, "name")))
+            api(st, &a, "PATCH", &format!("{API}/{}?supportsAllDrives=true", enc(json_str(&f, "id"))), &[], Some(json!({"trashed": true}))).await?;
+            Ok(format!("Moved {} to the trash (it can be restored from Drive's trash for 30 days).", json_str(&f, "name")))
         }
         _ => Err(format!("unknown tool {name}")),
     }
@@ -528,12 +506,31 @@ mod tests {
         assert_eq!(parts("/School//CSE 21/ "), vec!["School", "CSE 21"]);
         assert!(looks_like_id("1AbC-def_ghIJKLmnopQ"));
         assert!(!looks_like_id("School/CSE 21"));
-        assert_eq!(safe_name("a/b:c.pdf"), "a_b_c.pdf");
         assert_eq!(export_type("application/vnd.google-apps.document", "").unwrap().1, "pdf");
         assert_eq!(export_type("application/vnd.google-apps.spreadsheet", "csv").unwrap().1, "csv");
         assert!(export_type("application/vnd.google-apps.document", "xlsx").is_err());
-        assert!(in_workdir("/bots/a", "../x").is_err());
-        assert_eq!(in_workdir("/bots/a", "drive/x.pdf").unwrap(), PathBuf::from("/bots/a/drive/x.pdf"));
+    }
+
+    #[test]
+    fn download_dest_blocks_traversal_and_symlink_escape() {
+        let base = std::env::temp_dir().join(format!("obot-drive-jail-{}", crate::util::new_id()));
+        let work = base.join("work");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let ok = download_dest(&work, "drive/x.pdf", "x.pdf").unwrap();
+        assert!(ok.ends_with("drive/x.pdf"));
+        assert!(download_dest(&work, "../outside/x.pdf", "x.pdf").is_err());
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, work.join("escape")).unwrap();
+            assert!(download_dest(&work, "escape/x.pdf", "x.pdf").is_err());
+            std::os::unix::fs::symlink(&outside, work.join("drive")).unwrap();
+            assert!(download_dest(&work, "", "x.pdf").is_err());
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

@@ -6,14 +6,14 @@
 //! the device whose browser you sign in with. When the app is connected to another computer, the
 //! app's own local server receives the sign-in and passes it to that computer (`callback`).
 //!
-//! Bots use the accounts through oBot tools (email_* here, calendar_* in calendar.rs, drive_* in drive.rs). Sending
-//! email, inviting people and deleting always ask the user first with a card.
+//! Bots use the accounts through oBot tools (email_* in email.rs, calendar_* in calendar.rs, drive_* in drive.rs).
 
 use std::collections::HashMap;
-use std::sync::{LazyLock, Mutex};
+use std::future::Future;
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
-use base64::engine::general_purpose::{STANDARD as B64, URL_SAFE as B64URL, URL_SAFE_NO_PAD as B64URL_NOPAD};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64URL_NOPAD;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -22,7 +22,7 @@ use sha2::{Digest, Sha256};
 use crate::config::Config;
 use crate::db::Bot;
 use crate::state::Shared;
-use crate::util::{new_id, now_ms, random_token, truncate_chars};
+use crate::util::{bot_allowed, http_agent, http_agent_with_timeout, json_str, new_id, now_ms, random_token, truncate_chars};
 
 // ------------------------------------------------------------------ settings
 
@@ -88,10 +88,7 @@ impl OAuthApps {
 
 fn pick(configured: &str, built_in: Option<&str>) -> String {
     let c = configured.trim();
-    if !c.is_empty() {
-        return c.to_string();
-    }
-    built_in.unwrap_or("").trim().to_string()
+    if !c.is_empty() { c.to_string() } else { built_in.unwrap_or("").trim().to_string() }
 }
 
 /// What the app sees about an account (no tokens).
@@ -107,12 +104,8 @@ pub fn view(a: &Account) -> Value {
 /// signs in again ("Update permissions") to allow them.
 pub fn missing(a: &Account) -> Vec<&'static str> {
     let mut m = vec![];
-    if a.provider == "google" && !has_drive(a) {
-        m.push("Google Drive");
-    }
-    if !crate::calendar::has_all_scopes(a) {
-        m.push("other calendars and free time");
-    }
+    if a.provider == "google" && !has_drive(a) { m.push("Google Drive"); }
+    if !crate::calendar::has_all_scopes(a) { m.push("other calendars and free time"); }
     m
 }
 
@@ -121,7 +114,7 @@ pub fn has_drive(a: &Account) -> bool {
     a.provider == "google" && a.scopes.split_whitespace().any(|x| x == DRIVE_SCOPE)
 }
 
-fn services(a: &Account) -> &'static str {
+pub(crate) fn services(a: &Account) -> &'static str {
     match (a.provider.as_str(), has_drive(a)) {
         ("google", true) => "Gmail, Google Calendar and Google Drive",
         ("google", false) => "Gmail and Google Calendar",
@@ -135,7 +128,7 @@ fn provider_label(provider: &str) -> &'static str {
 
 /// May this Bot use this account?
 pub fn allowed(a: &Account, bot_id: &str) -> bool {
-    a.bots.as_ref().map_or(true, |ids| ids.iter().any(|i| i == bot_id))
+    bot_allowed(&a.bots, bot_id)
 }
 
 pub fn for_bot<'a>(cfg: &'a Config, bot_id: &str) -> Vec<&'a Account> {
@@ -204,6 +197,9 @@ struct Pending {
 
 static PENDING: LazyLock<Mutex<HashMap<String, Pending>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
+/// Pooled HTTP agent with a longer transfer timeout for Drive downloads/uploads.
+static RAW_AGENT: LazyLock<ureq::Agent> = LazyLock::new(|| http_agent_with_timeout(Duration::from_secs(10), Duration::from_secs(300)));
+
 /// Percent-encode one URL component.
 pub fn enc(s: &str) -> String {
     let mut out = String::new();
@@ -218,11 +214,8 @@ pub fn enc(s: &str) -> String {
 
 /// Only addresses on the signing-in device itself are accepted as the place to return to.
 fn loopback_redirect(r: &str) -> Option<String> {
-    let rest = r.strip_prefix("http://")?;
-    let (host_port, path) = rest.split_once('/')?;
-    if path != "oauth/callback" {
-        return None;
-    }
+    let (host_port, path) = r.strip_prefix("http://")?.split_once('/')?;
+    if path != "oauth/callback" { return None; }
     let (host, port) = host_port.rsplit_once(':')?;
     port.parse::<u16>().ok()?;
     matches!(host, "127.0.0.1" | "localhost" | "[::1]").then(|| r.to_string())
@@ -305,16 +298,6 @@ impl HttpErr {
     }
 }
 
-fn agent() -> ureq::Agent {
-    // A connection that stops moving fails after 25 s (and reads are retried) instead of hanging;
-    // the read limit is per chunk, so big attachments still download.
-    ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(10))
-        .timeout_read(Duration::from_secs(25))
-        .timeout_write(Duration::from_secs(25))
-        .build()
-}
-
 fn read_body(resp: ureq::Response) -> Result<Value, HttpErr> {
     let text = resp.into_string().map_err(|e| HttpErr::Net(e.to_string()))?;
     if text.trim().is_empty() {
@@ -325,37 +308,46 @@ fn read_body(resp: ureq::Response) -> Result<Value, HttpErr> {
 
 /// Run a request, trying again (up to 3 times) when the connection couldn't be opened. Nothing was
 /// sent in that case, so it's safe even for sending email or using a one-time sign-in code.
-fn with_retry(make: impl Fn() -> Result<ureq::Response, ureq::Error>) -> Result<Value, HttpErr> {
+fn with_retry<T>(
+    make: impl Fn() -> Result<ureq::Response, Box<ureq::Error>>,
+    parse: impl FnOnce(ureq::Response) -> Result<T, HttpErr>,
+) -> Result<T, HttpErr> {
     let mut attempt = 0;
     loop {
         match make() {
-            Ok(r) => return read_body(r),
-            Err(ureq::Error::Status(code, r)) => return Err(HttpErr::Status(code, r.into_string().unwrap_or_default())),
-            Err(ureq::Error::Transport(t)) if attempt < 2 && matches!(t.kind(), ureq::ErrorKind::ConnectionFailed | ureq::ErrorKind::Dns) => {
-                attempt += 1;
-                std::thread::sleep(Duration::from_millis(700 * attempt));
-            }
-            Err(e) => return Err(HttpErr::Net(e.to_string())),
+            Ok(r) => return parse(r),
+            Err(e) => match *e {
+                ureq::Error::Status(code, r) => return Err(HttpErr::Status(code, r.into_string().unwrap_or_default())),
+                ureq::Error::Transport(t) if attempt < 2 && matches!(t.kind(), ureq::ErrorKind::ConnectionFailed | ureq::ErrorKind::Dns) => {
+                    attempt += 1;
+                    std::thread::sleep(Duration::from_millis(700 * attempt));
+                }
+                other => return Err(HttpErr::Net(other.to_string())),
+            },
         }
     }
 }
 
 fn post_form(url: &str, form: &[(&str, &str)]) -> Result<Value, HttpErr> {
-    with_retry(|| agent().post(url).send_form(form))
+    with_retry(|| http_agent().post(url).send_form(form).map_err(Box::new), read_body)
 }
 
 /// One API call with an access token. `body` is JSON unless it's None.
 fn http(method: &str, url: &str, token: &str, headers: &[(&str, &str)], body: Option<&Value>) -> Result<Value, HttpErr> {
-    with_retry(|| {
-        let mut req = agent().request(method, url).set("Authorization", &format!("Bearer {token}"));
-        for (k, v) in headers {
-            req = req.set(k, v);
-        }
-        match body {
-            Some(b) => req.send_json(b.clone()),
-            None => req.call(),
-        }
-    })
+    with_retry(
+        || {
+            let mut req = http_agent().request(method, url).set("Authorization", &format!("Bearer {token}"));
+            for (k, v) in headers {
+                req = req.set(k, v);
+            }
+            match body {
+                Some(b) => req.send_json(b.clone()),
+                None => req.call(),
+            }
+            .map_err(Box::new)
+        },
+        read_body,
+    )
 }
 
 /// Finish signing in with the code Google / Microsoft sent back. Returns the account's address.
@@ -394,7 +386,7 @@ pub async fn finish_login(st: &Shared, state: &str, code: &str) -> Result<String
         if refresh.is_empty() || access.is_empty() {
             return Err("Sign-in didn't give oBot lasting access. Try again and allow everything on the permission screen.".into());
         }
-        Ok((refresh, access, v.get("expires_in").and_then(Value::as_i64).unwrap_or(3600), s(&v, "scope")))
+        Ok((refresh, access, v.get("expires_in").and_then(Value::as_i64).unwrap_or(3600), json_str(&v, "scope").to_string()))
     })
     .await
     .map_err(|e| e.to_string())??;
@@ -405,12 +397,12 @@ pub async fn finish_login(st: &Shared, state: &str, code: &str) -> Result<String
     let (email, name) = tokio::task::spawn_blocking(move || -> Result<(String, String), String> {
         if provider == "google" {
             let v = http("GET", "https://openidconnect.googleapis.com/v1/userinfo", &token, &[], None).map_err(|e| e.message())?;
-            Ok((s(&v, "email"), s(&v, "name")))
+            Ok((json_str(&v, "email").to_string(), json_str(&v, "name").to_string()))
         } else {
             let v = http("GET", "https://graph.microsoft.com/v1.0/me?$select=mail,userPrincipalName,displayName", &token, &[], None)
                 .map_err(|e| e.message())?;
-            let mail = s(&v, "mail");
-            Ok((if mail.is_empty() { s(&v, "userPrincipalName") } else { mail }, s(&v, "displayName")))
+            let mail = json_str(&v, "mail");
+            Ok((if mail.is_empty() { json_str(&v, "userPrincipalName") } else { mail }.to_string(), json_str(&v, "displayName").to_string()))
         }
     })
     .await
@@ -419,45 +411,32 @@ pub async fn finish_login(st: &Shared, state: &str, code: &str) -> Result<String
         return Err("Couldn't read the account's email address".into());
     }
 
-    let id = {
-        let mut cfg = st.config.write().await;
+    let email_copy = email.clone();
+    let provider_copy = p.provider.clone();
+    let reconnect = p.reconnect.clone();
+    let id = st.update_config(move |cfg| {
         let now = now_ms();
-        let existing = cfg
-            .accounts
-            .iter()
-            .position(|a| p.reconnect.as_deref() == Some(a.id.as_str()) || (a.provider == p.provider && a.email.eq_ignore_ascii_case(&email)));
-        match existing {
+        let existing = cfg.accounts.iter().position(|a| {
+            reconnect.as_deref() == Some(a.id.as_str()) || (a.provider == provider_copy && a.email.eq_ignore_ascii_case(&email_copy))
+        });
+        Ok(match existing {
             Some(i) => {
                 let a = &mut cfg.accounts[i];
-                a.email = email.clone();
-                a.name = name;
-                a.refresh_token = refresh;
-                a.last_refresh = now;
-                a.needs_reconnect = false;
-                a.scopes = scopes;
+                a.email = email_copy; a.name = name; a.refresh_token = refresh;
+                a.last_refresh = now; a.needs_reconnect = false; a.scopes = scopes;
                 a.id.clone()
             }
             None => {
-                let a = Account {
-                    id: new_id(),
-                    provider: p.provider.clone(),
-                    email: email.clone(),
-                    name,
-                    refresh_token: refresh,
-                    bots: None,
-                    added_at: now,
-                    last_refresh: now,
-                    needs_reconnect: false,
-                    scopes,
-                };
-                let id = a.id.clone();
-                cfg.accounts.push(a);
+                let id = new_id();
+                cfg.accounts.push(Account {
+                    id: id.clone(), provider: provider_copy, email: email_copy, name, refresh_token: refresh,
+                    bots: None, added_at: now, last_refresh: now, needs_reconnect: false, scopes,
+                });
                 id
             }
-        }
-    };
+        })
+    }).await.map_err(|e| e.to_string())?;
     cache_token(&id, &access, expires_in);
-    st.save_config().await.map_err(|e| e.to_string())?;
     let settings = st.config.read().await.settings_json();
     st.emit("settings.updated", json!({ "settings": settings }));
     st.emit("account.connected", json!({ "id": id, "email": email, "provider": p.provider }));
@@ -467,13 +446,13 @@ pub async fn finish_login(st: &Shared, state: &str, code: &str) -> Result<String
 /// Sign out: tell Google to forget oBot's access (Microsoft has no such call for apps like this),
 /// then remove the account.
 pub async fn remove(st: &Shared, id: &str) -> Result<(), String> {
-    let acct = {
-        let mut cfg = st.config.write().await;
-        let pos = cfg.accounts.iter().position(|a| a.id == id).ok_or("No such account")?;
-        cfg.accounts.remove(pos)
-    };
+    let target = id.to_string();
+    let acct = st.update_config(move |cfg| {
+        let pos = cfg.accounts.iter().position(|a| a.id == target).ok_or_else(|| anyhow::anyhow!("No such account"))?;
+        Ok(cfg.accounts.remove(pos))
+    }).await.map_err(|e| e.to_string())?;
     forget_token(id);
-    st.save_config().await.map_err(|e| e.to_string())?;
+    if let Ok(mut locks) = REFRESH_LOCKS.lock() { locks.remove(id); }
     if acct.provider == "google" && !crate::vault::is_locked(&acct.refresh_token) {
         let token = acct.refresh_token.clone();
         let _ = tokio::task::spawn_blocking(move || post_form("https://oauth2.googleapis.com/revoke", &[("token", &token)])).await;
@@ -485,6 +464,13 @@ pub async fn remove(st: &Shared, id: &str) -> Result<(), String> {
 
 /// Access tokens in memory only (account id -> token, expiry in unix ms).
 static TOKENS: LazyLock<Mutex<HashMap<String, (String, i64)>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+/// Per-account refresh singleflight locks so concurrent callers never race rotating refresh tokens.
+static REFRESH_LOCKS: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn refresh_lock(id: &str) -> Arc<tokio::sync::Mutex<()>> {
+    let mut map = REFRESH_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+    map.entry(id.to_string()).or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))).clone()
+}
 
 fn cache_token(id: &str, token: &str, expires_in: i64) {
     let mut t = TOKENS.lock().unwrap_or_else(|e| e.into_inner());
@@ -504,12 +490,54 @@ fn forget_token(id: &str) {
 }
 
 /// A working access token for the account, refreshing (and saving a new refresh token) when needed.
-async fn access_token(st: &Shared, id: &str, force: bool) -> Result<String, String> {
-    if !force {
+async fn access_token(st: &Shared, id: &str, force: bool, failed_token: Option<&str>) -> Result<String, String> {
+    access_token_with(st, id, force, failed_token, |acct, apps| async move {
+        tokio::task::spawn_blocking(move || match acct.provider.as_str() {
+            "google" => {
+                let (cid, secret) = apps.google().ok_or_else(|| HttpErr::Net("Google sign-in isn't set up".into()))?;
+                post_form(GOOGLE_TOKEN, &[("client_id", &cid), ("client_secret", &secret), ("refresh_token", &acct.refresh_token), ("grant_type", "refresh_token")])
+            }
+            _ => {
+                let cid = apps.microsoft().ok_or_else(|| HttpErr::Net("Microsoft sign-in isn't set up".into()))?;
+                post_form(MS_TOKEN, &[("client_id", &cid), ("refresh_token", &acct.refresh_token), ("grant_type", "refresh_token"), ("scope", MS_SCOPES)])
+            }
+        })
+        .await
+        .map_err(|e| HttpErr::Net(e.to_string()))?
+    })
+    .await
+}
+
+/// Core singleflight OAuth refresh implementation (accepts a pluggable refresh call for testing).
+async fn access_token_with<F, Fut>(
+    st: &Shared,
+    id: &str,
+    force: bool,
+    failed_token: Option<&str>,
+    refresh: F,
+) -> Result<String, String>
+where
+    F: FnOnce(Account, OAuthApps) -> Fut,
+    Fut: Future<Output = Result<Value, HttpErr>>,
+{
+    if !force && failed_token.is_none() {
         if let Some(t) = cached_token(id) {
             return Ok(t);
         }
     }
+    let lock = refresh_lock(id);
+    let _guard = lock.lock().await;
+
+    // Re-check cache under the singleflight lock: another caller may have already refreshed.
+    if !force {
+        if let Some(t) = cached_token(id) {
+            if failed_token != Some(t.as_str()) {
+                return Ok(t);
+            }
+            forget_token(id);
+        }
+    }
+
     let (acct, apps) = {
         let cfg = st.config.read().await;
         let a = cfg.accounts.iter().find(|a| a.id == id).cloned().ok_or("That account was removed")?;
@@ -523,45 +551,40 @@ async fn access_token(st: &Shared, id: &str, force: bool) -> Result<String, Stri
     if acct.needs_reconnect || acct.refresh_token.is_empty() || crate::vault::is_locked(&acct.refresh_token) {
         return Err(reconnect_msg);
     }
-    let provider = acct.provider.clone();
-    let rt = acct.refresh_token.clone();
-    let res = tokio::task::spawn_blocking(move || match provider.as_str() {
-        "google" => {
-            let (cid, secret) = apps.google().ok_or_else(|| HttpErr::Net("Google sign-in isn't set up".into()))?;
-            post_form(GOOGLE_TOKEN, &[("client_id", &cid), ("client_secret", &secret), ("refresh_token", &rt), ("grant_type", "refresh_token")])
-        }
-        _ => {
-            let cid = apps.microsoft().ok_or_else(|| HttpErr::Net("Microsoft sign-in isn't set up".into()))?;
-            post_form(MS_TOKEN, &[("client_id", &cid), ("refresh_token", &rt), ("grant_type", "refresh_token"), ("scope", MS_SCOPES)])
-        }
-    })
-    .await
-    .map_err(|e| e.to_string())?;
-    match res {
+
+    match refresh(acct.clone(), apps).await {
         Ok(v) => {
             let access = v.get("access_token").and_then(Value::as_str).unwrap_or("").to_string();
             if access.is_empty() {
                 return Err("Couldn't get access to the account (no token in the answer)".into());
             }
-            cache_token(id, &access, v.get("expires_in").and_then(Value::as_i64).unwrap_or(3600));
-            // Microsoft hands out a new refresh token each time; keep the newest one.
+            let expires_in = v.get("expires_in").and_then(Value::as_i64).unwrap_or(3600);
+            // Microsoft hands out a new single-use refresh token each time; persist transactionally.
             let new_rt = v.get("refresh_token").and_then(Value::as_str).unwrap_or("").to_string();
-            let scopes = s(&v, "scope");
-            let mut scopes_changed = false;
-            {
-                let mut cfg = st.config.write().await;
-                if let Some(a) = cfg.accounts.iter_mut().find(|a| a.id == id) {
-                    if !new_rt.is_empty() {
-                        a.refresh_token = new_rt;
-                    }
-                    if !scopes.is_empty() && a.scopes != scopes {
-                        a.scopes = scopes;
-                        scopes_changed = true;
-                    }
+            let rotated = !new_rt.is_empty();
+            let scopes = json_str(&v, "scope").to_string();
+            let acct_id = id.to_string();
+            let save_res = st.update_config(move |cfg| {
+                let mut scopes_changed = false;
+                if let Some(a) = cfg.accounts.iter_mut().find(|a| a.id == acct_id) {
+                    if !new_rt.is_empty() { a.refresh_token = new_rt; }
+                    if !scopes.is_empty() && a.scopes != scopes { a.scopes = scopes; scopes_changed = true; }
                     a.last_refresh = now_ms();
                 }
-            }
-            let _ = st.save_config().await;
+                Ok(scopes_changed)
+            }).await;
+            let scopes_changed = match save_res {
+                Ok(changed) => changed,
+                Err(e) if rotated => {
+                    tracing::error!("accounts: failed to persist rotated refresh token for {}: {e}", acct.email);
+                    return Err(format!("Couldn't save refreshed sign-in for {}: {e}", acct.email));
+                }
+                Err(e) => {
+                    tracing::warn!("accounts: failed to save last_refresh for {}: {e}", acct.email);
+                    false
+                }
+            };
+            cache_token(id, &access, expires_in);
             if scopes_changed {
                 let settings = st.config.read().await.settings_json();
                 st.emit("settings.updated", json!({ "settings": settings }));
@@ -569,13 +592,13 @@ async fn access_token(st: &Shared, id: &str, force: bool) -> Result<String, Stri
             Ok(access)
         }
         Err(HttpErr::Status(400, body)) | Err(HttpErr::Status(401, body)) if body.contains("invalid_grant") => {
-            {
-                let mut cfg = st.config.write().await;
-                if let Some(a) = cfg.accounts.iter_mut().find(|a| a.id == id) {
-                    a.needs_reconnect = true;
-                }
+            let acct_id = id.to_string();
+            if let Err(e) = st.update_config(move |cfg| {
+                if let Some(a) = cfg.accounts.iter_mut().find(|a| a.id == acct_id) { a.needs_reconnect = true; }
+                Ok(())
+            }).await {
+                tracing::warn!("accounts: failed to save needs_reconnect for {}: {e}", acct.email);
             }
-            let _ = st.save_config().await;
             let settings = st.config.read().await.settings_json();
             st.emit("settings.updated", json!({ "settings": settings }));
             tracing::warn!("accounts: {} {} needs reconnecting", acct.provider, acct.email);
@@ -597,11 +620,11 @@ pub fn spawn_keep_alive(st: Shared) {
                 .await
                 .accounts
                 .iter()
-                .filter(|a| !a.needs_reconnect && now_ms() - a.last_refresh > 7 * 24 * 3600_000)
+                .filter(|a| !a.needs_reconnect && now_ms() - a.last_refresh > 7 * 24 * 3_600_000)
                 .map(|a| a.id.clone())
                 .collect();
             for id in stale {
-                if let Err(e) = access_token(&st, &id, true).await {
+                if let Err(e) = access_token(&st, &id, true, None).await {
                     tracing::warn!("accounts: couldn't renew a sign-in: {e}");
                 }
             }
@@ -630,41 +653,35 @@ pub(crate) async fn api_raw(
     method: &str,
     url: &str,
     headers: &[(&str, &str)],
-    body: Option<std::sync::Arc<Vec<u8>>>,
+    body: Option<Arc<Vec<u8>>>,
     max: u64,
 ) -> Result<(Vec<u8>, Option<String>), String> {
     let (m, u) = (method.to_string(), url.to_string());
     let hs: Vec<(String, String)> = headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
     with_token(st, acct, method, move |t| {
-        let mut attempt = 0;
-        loop {
-            let mut req = agent().request(&m, &u).set("Authorization", &format!("Bearer {t}"));
-            for (k, v) in &hs {
-                req = req.set(k, v);
-            }
-            let res = match &body {
-                Some(b) => req.send_bytes(b),
-                None => req.call(),
-            };
-            match res {
-                Ok(r) => {
-                    let location = r.header("location").map(str::to_string);
-                    let mut out = vec![];
-                    use std::io::Read;
-                    r.into_reader().take(max + 1).read_to_end(&mut out).map_err(|e| HttpErr::Net(e.to_string()))?;
-                    if out.len() as u64 > max {
-                        return Err(HttpErr::Net(format!("the file is bigger than {} MB", max / (1024 * 1024))));
-                    }
-                    return Ok((out, location));
+        with_retry(
+            || {
+                let mut req = RAW_AGENT.request(&m, &u).set("Authorization", &format!("Bearer {t}"));
+                for (k, v) in &hs {
+                    req = req.set(k, v);
                 }
-                Err(ureq::Error::Status(code, r)) => return Err(HttpErr::Status(code, r.into_string().unwrap_or_default())),
-                Err(ureq::Error::Transport(tr)) if attempt < 2 && matches!(tr.kind(), ureq::ErrorKind::ConnectionFailed | ureq::ErrorKind::Dns) => {
-                    attempt += 1;
-                    std::thread::sleep(Duration::from_millis(700 * attempt));
+                match &body {
+                    Some(b) => req.send_bytes(b),
+                    None => req.call(),
                 }
-                Err(e) => return Err(HttpErr::Net(e.to_string())),
-            }
-        }
+                .map_err(Box::new)
+            },
+            |r| {
+                let location = r.header("location").map(str::to_string);
+                let mut out = vec![];
+                use std::io::Read;
+                r.into_reader().take(max + 1).read_to_end(&mut out).map_err(|e| HttpErr::Net(e.to_string()))?;
+                if out.len() as u64 > max {
+                    return Err(HttpErr::Net(format!("the file is bigger than {} MB", max / (1024 * 1024))));
+                }
+                Ok((out, location))
+            },
+        )
     })
     .await
 }
@@ -677,16 +694,15 @@ async fn with_token<T: Send + 'static>(
     method: &str,
     call: impl Fn(&str) -> Result<T, HttpErr> + Send + Sync + 'static,
 ) -> Result<T, String> {
-    let call = std::sync::Arc::new(call);
-    let mut token = access_token(st, &acct.id, false).await?;
+    let call = Arc::new(call);
+    let mut token = access_token(st, &acct.id, false, None).await?;
     for attempt in 0..2 {
         let (c, t) = (call.clone(), token.clone());
         let res = tokio::task::spawn_blocking(move || c(&t)).await.map_err(|e| e.to_string())?;
         match res {
             Ok(v) => return Ok(v),
             Err(HttpErr::Status(401, _)) if attempt == 0 => {
-                forget_token(&acct.id);
-                token = access_token(st, &acct.id, true).await?;
+                token = access_token(st, &acct.id, false, Some(&token)).await?;
             }
             // A dropped connection: reading again is safe; changes aren't retried (they may have happened).
             Err(HttpErr::Net(_)) if attempt == 0 && method == "GET" => {
@@ -699,7 +715,6 @@ async fn with_token<T: Send + 'static>(
                 ));
             }
             Err(HttpErr::Status(403, body)) if body.contains("SERVICE_DISABLED") || body.contains("has not been used in project") => {
-                // Google's error names the page where the API is turned on.
                 let link = body
                     .split(['"', ' ', '\\'])
                     .find(|w| w.starts_with("https://console.developers.google.com/apis/api/") || w.starts_with("https://console.cloud.google.com/apis/"))
@@ -715,61 +730,7 @@ async fn with_token<T: Send + 'static>(
     Err("Couldn't get access to the account".into())
 }
 
-// ------------------------------------------------------------------ bot tools
-
-pub fn tool_definitions() -> Vec<Value> {
-    let account = json!({"type": "string", "description": "The account's email address (see list_accounts). Can be left out when you have only one account."});
-    let to = json!({"type": "array", "items": {"type": "string"}});
-    vec![
-        json!({"name": "list_accounts", "description": "List the email/calendar accounts the user connected for you.",
-               "inputSchema": {"type": "object", "properties": {}}}),
-        json!({"name": "email_search", "description": "Search or list email (newest first). Google accounts use Gmail search syntax (from:ann is:unread newer_than:7d subject:invoice has:attachment in:inbox). Microsoft accounts use Outlook search words (from:ann subject:invoice, or plain words); leave query empty for the latest mail.",
-               "inputSchema": {"type": "object", "properties": {"account": account, "query": {"type": "string"},
-                   "max": {"type": "integer", "description": "1-25, default 10"}}}}),
-        json!({"name": "email_read", "description": "Read one email: headers, the text of the message and its attachments (names and ids).",
-               "inputSchema": {"type": "object", "properties": {"account": account, "id": {"type": "string", "description": "The email's id from email_search"}}, "required": ["id"]}}),
-        json!({"name": "email_attachment", "description": "Save an email attachment into your working folder (then you can open it, or pass it on with send_file).",
-               "inputSchema": {"type": "object", "properties": {"account": account, "id": {"type": "string", "description": "The email's id"},
-                   "attachment_id": {"type": "string"}}, "required": ["id", "attachment_id"]}}),
-        json!({"name": "email_send", "description": "Send an email, or reply to one (give reply_to = the email's id; the reply stays in the same conversation). The user sees the whole email on an Allow / Deny card and it's only sent if they allow it; this waits for their answer. Set draft:true to only save a draft in their mailbox (no card).",
-               "inputSchema": {"type": "object", "properties": {"account": account, "to": to, "cc": to, "bcc": to,
-                   "subject": {"type": "string", "description": "Can be left out when replying"},
-                   "body": {"type": "string", "description": "Plain text, laid out the way a person writes an email, with real line breaks: the greeting on its own line, a blank line between paragraphs, and the sign-off and the name each on their own line. Never one long line."},
-                   "reply_to": {"type": "string", "description": "Id of the email you're replying to"},
-                   "attachments": {"type": "array", "items": {"type": "string"}, "description": "File paths (absolute or in your working folder)"},
-                   "draft": {"type": "boolean"}}, "required": ["body"]}}),
-        json!({"name": "email_update", "description": "Organize emails: mark read/unread, archive, star/flag, add or remove Gmail labels, or move to trash (trash asks the user first).",
-               "inputSchema": {"type": "object", "properties": {"account": account, "ids": {"type": "array", "items": {"type": "string"}},
-                   "read": {"type": "boolean"}, "archive": {"type": "boolean"}, "star": {"type": "boolean"}, "trash": {"type": "boolean"},
-                   "add_labels": {"type": "array", "items": {"type": "string"}, "description": "Gmail only: label names"},
-                   "remove_labels": {"type": "array", "items": {"type": "string"}, "description": "Gmail only: label names"}}, "required": ["ids"]}}),
-    ]
-}
-
-/// Tools that may wait for the user's Allow / Deny.
-pub fn waits_for_user(name: &str) -> bool {
-    matches!(name, "email_send" | "email_update")
-}
-
-pub fn is_tool(name: &str) -> bool {
-    name == "list_accounts" || name.starts_with("email_")
-}
-
-fn s(v: &Value, k: &str) -> String {
-    v.get(k).and_then(Value::as_str).unwrap_or("").trim().to_string()
-}
-
-fn list(v: &Value, k: &str) -> Vec<String> {
-    match v.get(k) {
-        Some(Value::Array(a)) => a.iter().filter_map(|x| x.as_str()).map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect(),
-        Some(Value::String(t)) => t.split([',', ';']).map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect(),
-        _ => vec![],
-    }
-}
-
-fn flag(v: &Value, k: &str) -> Option<bool> {
-    v.get(k).and_then(Value::as_bool)
-}
+// ------------------------------------------------------------------ shared tool helpers & email delegates
 
 /// Pick the account a tool call is about.
 pub(crate) fn choose(cfg: &Config, bot: &Bot, args: &Value) -> Result<Account, String> {
@@ -777,7 +738,7 @@ pub(crate) fn choose(cfg: &Config, bot: &Bot, args: &Value) -> Result<Account, S
     if mine.is_empty() {
         return Err("No email or calendar account is connected for you. Ask the user to connect one in Settings › Connections and pick you there.".into());
     }
-    let want = s(args, "account");
+    let want = json_str(args, "account");
     if want.is_empty() {
         if mine.len() == 1 {
             return Ok(mine[0].clone());
@@ -786,51 +747,12 @@ pub(crate) fn choose(cfg: &Config, bot: &Bot, args: &Value) -> Result<Account, S
         return Err(format!("Say which account (\"account\"): {}", names.join(", ")));
     }
     mine.iter()
-        .find(|a| a.email.eq_ignore_ascii_case(&want) || a.id == want)
+        .find(|a| a.email.eq_ignore_ascii_case(want) || a.id == want)
         .map(|a| (*a).clone())
         .ok_or_else(|| {
             let names: Vec<_> = mine.iter().map(|a| a.email.as_str()).collect();
             format!("{want} isn't one of your accounts. You can use: {}", names.join(", "))
         })
-}
-
-pub async fn tool(st: &Shared, bot: &Bot, name: &str, args: &Value) -> Result<String, String> {
-    let cfg = st.config.read().await.clone();
-    if name == "list_accounts" {
-        let mine = for_bot(&cfg, &bot.id);
-        if mine.is_empty() {
-            return Ok("No accounts are connected for you. The user can connect Gmail or Outlook in Settings › Connections.".into());
-        }
-        return Ok(mine
-            .iter()
-            .map(|a| format!("- {} · {}{}", a.email, services(a), if a.needs_reconnect { " · needs reconnecting" } else { "" }))
-            .collect::<Vec<_>>()
-            .join("\n"));
-    }
-    let acct = choose(&cfg, bot, args)?;
-    let google = acct.provider == "google";
-    match name {
-        "email_search" => if google { gmail::search(st, &acct, args).await } else { outlook::search(st, &acct, args).await },
-        "email_read" => if google { gmail::read(st, &acct, args).await } else { outlook::read(st, &acct, args).await },
-        "email_attachment" => {
-            let (fname, bytes) = if google { gmail::attachment(st, &acct, args).await? } else { outlook::attachment(st, &acct, args).await? };
-            let dir = std::path::Path::new(&bot.workdir).join("attachments");
-            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-            let safe: String = fname.chars().map(|c| if c.is_alphanumeric() || " .-_()".contains(c) { c } else { '_' }).collect();
-            let safe = if safe.trim().is_empty() { "attachment".to_string() } else { safe.trim().to_string() };
-            let mut path = dir.join(&safe);
-            let mut n = 2;
-            while path.exists() {
-                path = dir.join(format!("{n}-{safe}"));
-                n += 1;
-            }
-            std::fs::write(&path, &bytes).map_err(|e| e.to_string())?;
-            Ok(format!("Saved {} ({} KB) to {}", fname, bytes.len() / 1024 + 1, path.display()))
-        }
-        "email_send" => send(st, bot, &acct, args).await,
-        "email_update" => update(st, bot, &acct, args).await,
-        _ => Err(format!("unknown tool {name}")),
-    }
 }
 
 /// Ask the user with an Allow / Deny card. Never offers "Always allow".
@@ -840,638 +762,16 @@ pub(crate) async fn confirm(st: &Shared, bot: &Bot, tool: &str, summary: &str, i
         .map_err(|e| e.to_string())
 }
 
-fn resolve_path(bot: &Bot, p: &str) -> std::path::PathBuf {
-    let path = std::path::Path::new(p);
-    if path.is_absolute() { path.to_path_buf() } else { std::path::Path::new(&bot.workdir).join(path) }
-}
-
-/// One outgoing email, after checks.
-pub struct Outgoing {
-    pub to: Vec<String>,
-    pub cc: Vec<String>,
-    pub bcc: Vec<String>,
-    pub subject: String,
-    pub body: String,
-    pub reply_to: String,
-    /// (file name, mime type, bytes)
-    pub files: Vec<(String, String, Vec<u8>)>,
-}
-
-async fn send(st: &Shared, bot: &Bot, acct: &Account, args: &Value) -> Result<String, String> {
-    let draft = flag(args, "draft").unwrap_or(false);
-    let mut out = Outgoing {
-        to: list(args, "to"),
-        cc: list(args, "cc"),
-        bcc: list(args, "bcc"),
-        subject: s(args, "subject"),
-        body: args.get("body").and_then(Value::as_str).unwrap_or("").to_string(),
-        reply_to: s(args, "reply_to"),
-        files: vec![],
-    };
-    for a in out.to.iter().chain(&out.cc).chain(&out.bcc) {
-        if !a.contains('@') {
-            return Err(format!("“{a}” isn't an email address"));
-        }
-    }
-    if out.reply_to.is_empty() && out.to.is_empty() {
-        return Err("Say who it's to (\"to\")".into());
-    }
-    if out.body.trim().is_empty() {
-        return Err("The email has no text (\"body\")".into());
-    }
-    let mut total = 0usize;
-    for p in list(args, "attachments") {
-        let path = resolve_path(bot, &p);
-        let bytes = std::fs::read(&path).map_err(|e| format!("Couldn't read {}: {e}", path.display()))?;
-        total += bytes.len();
-        let fname = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "file".into());
-        let mime = mime_guess::from_path(&path).first_or_octet_stream().essence_str().to_string();
-        out.files.push((fname, mime, bytes));
-    }
-    if total > 20 * 1024 * 1024 {
-        return Err("Attachments are too big (more than 20 MB together)".into());
-    }
-    // Replies: fill in the subject and who it goes to from the original.
-    let google = acct.provider == "google";
-    let original = if out.reply_to.is_empty() {
-        None
-    } else if google {
-        Some(gmail::reply_info(st, acct, &out.reply_to).await?)
-    } else {
-        Some(outlook::reply_info(st, acct, &out.reply_to).await?)
-    };
-    if let Some(o) = &original {
-        if out.subject.is_empty() {
-            out.subject = if o.subject.to_lowercase().starts_with("re:") { o.subject.clone() } else { format!("Re: {}", o.subject) };
-        }
-        if out.to.is_empty() {
-            out.to = vec![o.reply_address.clone()];
-        }
-    }
-    let files: Vec<String> = out.files.iter().map(|f| f.0.clone()).collect();
-    if !draft {
-        let summary = format!("Send an email from {} to {}: “{}”", acct.email, out.to.join(", "), out.subject);
-        let input = json!({
-            "kind": "email", "account": acct.email, "to": out.to, "cc": out.cc, "bcc": out.bcc,
-            "subject": out.subject, "body": truncate_chars(&out.body, 8000), "attachments": files,
-            "reply_to_subject": original.as_ref().map(|o| o.subject.clone()),
-        });
-        if !confirm(st, bot, "email_send", &summary, input, "").await? {
-            return Ok("The user said no, so the email was not sent.".into());
-        }
-    }
-    let what = if google { gmail::send(st, acct, &out, original.as_ref(), draft).await? } else { outlook::send(st, acct, &out, draft).await? };
-    Ok(if draft {
-        format!("Saved a draft in {}'s mailbox ({what}). It wasn't sent.", acct.email)
-    } else {
-        format!("Sent “{}” to {}.", out.subject, out.to.join(", "))
-    })
-}
-
-async fn update(st: &Shared, bot: &Bot, acct: &Account, args: &Value) -> Result<String, String> {
-    let ids = list(args, "ids");
-    if ids.is_empty() {
-        return Err("Give the emails' ids (\"ids\")".into());
-    }
-    if ids.len() > 100 {
-        return Err("At most 100 emails at once".into());
-    }
-    let trash = flag(args, "trash").unwrap_or(false);
-    if trash {
-        let summary = format!("Move {} to the trash in {}", if ids.len() == 1 { "1 email".to_string() } else { format!("{} emails", ids.len()) }, acct.email);
-        let subjects = if acct.provider == "google" { gmail::subjects(st, acct, &ids).await } else { outlook::subjects(st, acct, &ids).await };
-        if !confirm(st, bot, "email_update", &summary, json!({"kind": "email-trash", "account": acct.email, "subjects": subjects}), "").await? {
-            return Ok("The user said no, so nothing was moved to the trash.".into());
-        }
-    }
-    if acct.provider == "google" { gmail::update(st, acct, &ids, args).await } else { outlook::update(st, acct, &ids, args).await }
-}
-
-// ------------------------------------------------------------------ times
-
 /// A time for the Bot, in the user's timezone: "Thu 2026-11-05 14:00".
 pub(crate) fn fmt_ms(ms: i64) -> String {
     crate::util::to_local(ms).map(|d| d.format("%a %Y-%m-%d %H:%M").to_string()).unwrap_or_default()
 }
 
-// ------------------------------------------------------------------ helpers shared by providers
-
-/// Rough plain text from an HTML email.
-pub fn html_to_text(html: &str) -> String {
-    let mut out = String::with_capacity(html.len() / 2);
-    let lower = html.to_ascii_lowercase();
-    let mut i = 0;
-    let b = html.as_bytes();
-    while i < b.len() {
-        if b[i] == b'<' {
-            let rest = &lower[i..];
-            for skip in ["<style", "<script", "<head"] {
-                if rest.starts_with(skip) {
-                    let close = format!("</{}", &skip[1..]);
-                    if let Some(end) = rest.find(&close) {
-                        i += end;
-                        break;
-                    }
-                }
-            }
-            let rest = &lower[i..];
-            if rest.starts_with("<br") || rest.starts_with("<p") || rest.starts_with("</p") || rest.starts_with("<div") || rest.starts_with("</div")
-                || rest.starts_with("<tr") || rest.starts_with("<li") || rest.starts_with("<h")
-            {
-                out.push('\n');
-            }
-            match html[i..].find('>') {
-                Some(e) => i += e + 1,
-                None => break,
-            }
-        } else {
-            let next = html[i..].find('<').map(|n| i + n).unwrap_or(b.len());
-            out.push_str(&html[i..next]);
-            i = next;
-        }
-    }
-    let out = out
-        .replace("&nbsp;", " ")
-        .replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&#x27;", "'")
-        .replace('\r', "");
-    // Collapse runs of blank lines and spaces.
-    let mut clean = String::new();
-    let mut blank = 0;
-    for line in out.lines() {
-        let l = line.split_whitespace().collect::<Vec<_>>().join(" ");
-        if l.is_empty() {
-            blank += 1;
-            if blank > 1 {
-                continue;
-            }
-        } else {
-            blank = 0;
-        }
-        clean.push_str(&l);
-        clean.push('\n');
-    }
-    clean.trim().to_string()
-}
-
-/// What a reply needs from the original email.
-pub struct ReplyInfo {
-    pub subject: String,
-    pub reply_address: String,
-    pub thread_id: String,
-    pub message_id: String,
-    pub references: String,
-}
-
-mod gmail {
-    use super::*;
-
-    const BASE: &str = "https://gmail.googleapis.com/gmail/v1/users/me";
-
-    fn header(msg: &Value, name: &str) -> String {
-        msg.pointer("/payload/headers")
-            .and_then(Value::as_array)
-            .and_then(|hs| hs.iter().find(|h| h.get("name").and_then(Value::as_str).map_or(false, |n| n.eq_ignore_ascii_case(name))))
-            .and_then(|h| h.get("value").and_then(Value::as_str))
-            .unwrap_or("")
-            .to_string()
-    }
-
-    pub async fn search(st: &Shared, a: &Account, args: &Value) -> Result<String, String> {
-        let max = args.get("max").and_then(Value::as_i64).unwrap_or(10).clamp(1, 25);
-        let q = s(args, "query");
-        let v = api(st, a, "GET", &format!("{BASE}/messages?maxResults={max}&q={}", enc(&q)), &[], None).await?;
-        let ids: Vec<String> = v.get("messages").and_then(Value::as_array).map(|m| m.iter().filter_map(|x| x.get("id")?.as_str().map(str::to_string)).collect()).unwrap_or_default();
-        if ids.is_empty() {
-            return Ok(format!("No emails found in {}{}.", a.email, if q.is_empty() { String::new() } else { format!(" for “{q}”") }));
-        }
-        let mut lines = vec![format!("{} email(s) in {} (newest first):", ids.len(), a.email)];
-        for id in ids {
-            let m = api(st, a, "GET", &format!("{BASE}/messages/{id}?format=metadata&metadataHeaders=From&metadataHeaders=To&metadataHeaders=Subject&metadataHeaders=Date"), &[], None).await?;
-            let unread = m.get("labelIds").and_then(Value::as_array).map_or(false, |l| l.iter().any(|x| x == "UNREAD"));
-            let when = m.get("internalDate").and_then(Value::as_str).and_then(|d| d.parse::<i64>().ok()).map(fmt_ms).unwrap_or_default();
-            lines.push(format!(
-                "- id: {id} · {when} · From: {} · Subject: {}{}\n  {}",
-                header(&m, "From"),
-                header(&m, "Subject"),
-                if unread { " · unread" } else { "" },
-                truncate_chars(&s(&m, "snippet").replace("&#39;", "'").replace("&quot;", "\"").replace("&amp;", "&"), 200)
-            ));
-        }
-        Ok(lines.join("\n"))
-    }
-
-    fn decode(data: &str) -> Vec<u8> {
-        B64URL.decode(data.trim_end_matches('=').as_bytes()).or_else(|_| B64URL_NOPAD.decode(data.trim_end_matches('='))).unwrap_or_default()
-    }
-
-    /// Walk the MIME parts: (plain text, html, attachments [(name, id, size)]).
-    /// One attachment of an email. Gmail gives an attachment a new `attachmentId` every time the
-    /// email is fetched, so the id oBot shows the Bot is the stable MIME part number (`partId`).
-    struct File {
-        name: String,
-        part_id: String,
-        attachment_id: String,
-        size: i64,
-        inline: String,
-    }
-
-    fn walk(part: &Value, plain: &mut String, html: &mut String, files: &mut Vec<File>) {
-        let mime = s(part, "mimeType");
-        let fname = s(part, "filename");
-        let body = part.get("body").cloned().unwrap_or(Value::Null);
-        if !fname.is_empty() {
-            files.push(File {
-                name: fname,
-                part_id: s(part, "partId"),
-                attachment_id: s(&body, "attachmentId"),
-                size: body.get("size").and_then(Value::as_i64).unwrap_or(0),
-                inline: s(&body, "data"),
-            });
-        } else if mime == "text/plain" && plain.is_empty() {
-            *plain = String::from_utf8_lossy(&decode(&s(&body, "data"))).into_owned();
-        } else if mime == "text/html" && html.is_empty() {
-            *html = String::from_utf8_lossy(&decode(&s(&body, "data"))).into_owned();
-        }
-        if let Some(parts) = part.get("parts").and_then(Value::as_array) {
-            for p in parts {
-                walk(p, plain, html, files);
-            }
-        }
-    }
-
-    pub async fn read(st: &Shared, a: &Account, args: &Value) -> Result<String, String> {
-        let id = s(args, "id");
-        if id.is_empty() {
-            return Err("Give the email's id".into());
-        }
-        let m = api(st, a, "GET", &format!("{BASE}/messages/{}?format=full", enc(&id)), &[], None).await?;
-        let (mut plain, mut html, mut files) = (String::new(), String::new(), vec![]);
-        if let Some(p) = m.get("payload") {
-            walk(p, &mut plain, &mut html, &mut files);
-        }
-        let text = if !plain.trim().is_empty() { plain } else { html_to_text(&html) };
-        let mut out = format!(
-            "From: {}\nTo: {}\n{}Date: {}\nSubject: {}\nThread: {}\n\n{}",
-            header(&m, "From"),
-            header(&m, "To"),
-            match header(&m, "Cc") { c if c.is_empty() => String::new(), c => format!("Cc: {c}\n") },
-            header(&m, "Date"),
-            header(&m, "Subject"),
-            s(&m, "threadId"),
-            truncate_chars(text.trim(), 20_000)
-        );
-        if !files.is_empty() {
-            out.push_str("\n\nAttachments (save one with email_attachment):\n");
-            for f in files {
-                out.push_str(&format!("- {} ({} KB) · attachment_id: {}\n", f.name, f.size / 1024 + 1, f.part_id));
-            }
-        }
-        Ok(out)
-    }
-
-    pub async fn attachment(st: &Shared, a: &Account, args: &Value) -> Result<(String, Vec<u8>), String> {
-        let (id, aid) = (s(args, "id"), s(args, "attachment_id"));
-        let m = api(st, a, "GET", &format!("{BASE}/messages/{}?format=full", enc(&id)), &[], None).await?;
-        let (mut p, mut h, mut files) = (String::new(), String::new(), vec![]);
-        if let Some(pl) = m.get("payload") {
-            walk(pl, &mut p, &mut h, &mut files);
-        }
-        let f = files
-            .into_iter()
-            .find(|f| f.part_id == aid || f.attachment_id == aid)
-            .ok_or("That email has no attachment with this id (use the attachment_id email_read shows)")?;
-        if f.attachment_id.is_empty() {
-            return Ok((f.name, decode(&f.inline)));
-        }
-        let v = api(st, a, "GET", &format!("{BASE}/messages/{}/attachments/{}", enc(&id), enc(&f.attachment_id)), &[], None).await?;
-        Ok((f.name, decode(&s(&v, "data"))))
-    }
-
-    pub async fn reply_info(st: &Shared, a: &Account, id: &str) -> Result<ReplyInfo, String> {
-        let m = api(
-            st, a, "GET",
-            &format!("{BASE}/messages/{}?format=metadata&metadataHeaders=Subject&metadataHeaders=From&metadataHeaders=Reply-To&metadataHeaders=Message-ID&metadataHeaders=References", enc(id)),
-            &[], None,
-        )
-        .await
-        .map_err(|e| format!("Couldn't find the email you're replying to: {e}"))?;
-        let reply = match header(&m, "Reply-To") { r if r.is_empty() => header(&m, "From"), r => r };
-        let mid = header(&m, "Message-ID");
-        let refs = header(&m, "References");
-        Ok(ReplyInfo {
-            subject: header(&m, "Subject"),
-            reply_address: reply,
-            thread_id: s(&m, "threadId"),
-            references: if refs.is_empty() { mid.clone() } else { format!("{refs} {mid}") },
-            message_id: mid,
-        })
-    }
-
-    pub async fn send(st: &Shared, a: &Account, o: &Outgoing, orig: Option<&ReplyInfo>, draft: bool) -> Result<String, String> {
-        let raw = B64URL.encode(super::mime(&a.email, &a.name, o, orig));
-        let mut msg = json!({ "raw": raw });
-        if let Some(r) = orig {
-            msg["threadId"] = json!(r.thread_id);
-        }
-        if draft {
-            let v = api(st, a, "POST", &format!("{BASE}/drafts"), &[], Some(json!({ "message": msg }))).await?;
-            Ok(format!("draft id {}", s(&v, "id")))
-        } else {
-            let v = api(st, a, "POST", &format!("{BASE}/messages/send"), &[], Some(msg)).await?;
-            Ok(format!("id {}", s(&v, "id")))
-        }
-    }
-
-    pub async fn subjects(st: &Shared, a: &Account, ids: &[String]) -> Vec<String> {
-        let mut out = vec![];
-        for id in ids.iter().take(10) {
-            if let Ok(m) = api(st, a, "GET", &format!("{BASE}/messages/{}?format=metadata&metadataHeaders=Subject&metadataHeaders=From", enc(id)), &[], None).await {
-                out.push(format!("{} · {}", header(&m, "From"), header(&m, "Subject")));
-            }
-        }
-        if ids.len() > 10 {
-            out.push(format!("…and {} more", ids.len() - 10));
-        }
-        out
-    }
-
-    pub async fn update(st: &Shared, a: &Account, ids: &[String], args: &Value) -> Result<String, String> {
-        let mut add: Vec<String> = vec![];
-        let mut remove: Vec<String> = vec![];
-        let mut done = vec![];
-        match flag(args, "read") {
-            Some(true) => { remove.push("UNREAD".into()); done.push("marked read") }
-            Some(false) => { add.push("UNREAD".into()); done.push("marked unread") }
-            None => {}
-        }
-        match flag(args, "star") {
-            Some(true) => { add.push("STARRED".into()); done.push("starred") }
-            Some(false) => { remove.push("STARRED".into()); done.push("unstarred") }
-            None => {}
-        }
-        if flag(args, "archive") == Some(true) {
-            remove.push("INBOX".into());
-            done.push("archived");
-        }
-        let (want_add, want_remove) = (list(args, "add_labels"), list(args, "remove_labels"));
-        if !want_add.is_empty() || !want_remove.is_empty() {
-            let v = api(st, a, "GET", &format!("{BASE}/labels"), &[], None).await?;
-            let labels: Vec<(String, String)> = v.get("labels").and_then(Value::as_array).map(|l| l.iter().map(|x| (s(x, "name"), s(x, "id"))).collect()).unwrap_or_default();
-            let find = |n: &str| labels.iter().find(|l| l.0.eq_ignore_ascii_case(n)).map(|l| l.1.clone());
-            for n in &want_add {
-                let id = match find(n) {
-                    Some(id) => id,
-                    None => {
-                        let v = api(st, a, "POST", &format!("{BASE}/labels"), &[], Some(json!({"name": n}))).await?;
-                        s(&v, "id")
-                    }
-                };
-                add.push(id);
-            }
-            for n in &want_remove {
-                remove.push(find(n).ok_or_else(|| format!("There's no label called “{n}”"))?);
-            }
-            done.push("labels changed");
-        }
-        if !add.is_empty() || !remove.is_empty() {
-            api(st, a, "POST", &format!("{BASE}/messages/batchModify"), &[], Some(json!({"ids": ids, "addLabelIds": add, "removeLabelIds": remove}))).await?;
-        }
-        if flag(args, "trash") == Some(true) {
-            for id in ids {
-                api(st, a, "POST", &format!("{BASE}/messages/{}/trash", enc(id)), &[], None).await?;
-            }
-            done.push("moved to the trash");
-        }
-        if done.is_empty() {
-            return Err("Say what to change (read, archive, star, trash, add_labels or remove_labels)".into());
-        }
-        Ok(format!("{} email(s) {}.", ids.len(), done.join(", ")))
-    }
-}
-
-mod outlook {
-    use super::*;
-
-    const BASE: &str = "https://graph.microsoft.com/v1.0/me";
-
-    fn addr(v: &Value) -> String {
-        let n = v.pointer("/emailAddress/name").and_then(Value::as_str).unwrap_or("");
-        let a = v.pointer("/emailAddress/address").and_then(Value::as_str).unwrap_or("");
-        if n.is_empty() || n == a { a.to_string() } else { format!("{n} <{a}>") }
-    }
-
-    fn addrs(v: &Value, k: &str) -> String {
-        v.get(k).and_then(Value::as_array).map(|l| l.iter().map(addr).collect::<Vec<_>>().join(", ")).unwrap_or_default()
-    }
-
-    fn recips(list: &[String]) -> Value {
-        json!(list.iter().map(|a| json!({"emailAddress": {"address": bare(a)}})).collect::<Vec<_>>())
-    }
-
-    /// "Ann <ann@x.com>" -> "ann@x.com"
-    fn bare(a: &str) -> String {
-        match (a.find('<'), a.rfind('>')) {
-            (Some(i), Some(j)) if j > i => a[i + 1..j].trim().to_string(),
-            _ => a.trim().to_string(),
-        }
-    }
-
-    pub async fn search(st: &Shared, a: &Account, args: &Value) -> Result<String, String> {
-        let max = args.get("max").and_then(Value::as_i64).unwrap_or(10).clamp(1, 25);
-        let q = s(args, "query");
-        let select = "id,subject,from,receivedDateTime,bodyPreview,isRead,hasAttachments";
-        let url = if q.is_empty() {
-            format!("{BASE}/messages?$top={max}&$select={select}&$orderby=receivedDateTime%20desc")
-        } else {
-            format!("{BASE}/messages?$top={max}&$select={select}&$search={}", enc(&format!("\"{}\"", q.replace('"', ""))))
-        };
-        let v = api(st, a, "GET", &url, &[], None).await?;
-        let items = v.get("value").and_then(Value::as_array).cloned().unwrap_or_default();
-        if items.is_empty() {
-            return Ok(format!("No emails found in {}{}.", a.email, if q.is_empty() { String::new() } else { format!(" for “{q}”") }));
-        }
-        let mut lines = vec![format!("{} email(s) in {}:", items.len(), a.email)];
-        for m in items {
-            let when = chrono::DateTime::parse_from_rfc3339(&s(&m, "receivedDateTime")).map(|d| fmt_ms(d.timestamp_millis())).unwrap_or_default();
-            lines.push(format!(
-                "- id: {} · {when} · From: {} · Subject: {}{}{}\n  {}",
-                s(&m, "id"),
-                m.get("from").map(addr).unwrap_or_default(),
-                s(&m, "subject"),
-                if m.get("isRead") == Some(&json!(false)) { " · unread" } else { "" },
-                if m.get("hasAttachments") == Some(&json!(true)) { " · has attachments" } else { "" },
-                truncate_chars(&s(&m, "bodyPreview"), 200)
-            ));
-        }
-        Ok(lines.join("\n"))
-    }
-
-    pub async fn read(st: &Shared, a: &Account, args: &Value) -> Result<String, String> {
-        let id = s(args, "id");
-        if id.is_empty() {
-            return Err("Give the email's id".into());
-        }
-        let m = api(
-            st, a, "GET",
-            &format!("{BASE}/messages/{}?$select=subject,from,toRecipients,ccRecipients,receivedDateTime,body,hasAttachments,conversationId", enc(&id)),
-            &[("Prefer", "outlook.body-content-type=\"text\"")], None,
-        )
-        .await?;
-        let mut out = format!(
-            "From: {}\nTo: {}\n{}Date: {}\nSubject: {}\n\n{}",
-            m.get("from").map(addr).unwrap_or_default(),
-            addrs(&m, "toRecipients"),
-            match addrs(&m, "ccRecipients") { c if c.is_empty() => String::new(), c => format!("Cc: {c}\n") },
-            s(&m, "receivedDateTime"),
-            s(&m, "subject"),
-            truncate_chars(m.pointer("/body/content").and_then(Value::as_str).unwrap_or("").trim(), 20_000)
-        );
-        if m.get("hasAttachments") == Some(&json!(true)) {
-            let v = api(st, a, "GET", &format!("{BASE}/messages/{}/attachments?$select=id,name,size", enc(&id)), &[], None).await?;
-            out.push_str("\n\nAttachments (save one with email_attachment):\n");
-            for f in v.get("value").and_then(Value::as_array).cloned().unwrap_or_default() {
-                out.push_str(&format!("- {} ({} KB) · attachment_id: {}\n", s(&f, "name"), f.get("size").and_then(Value::as_i64).unwrap_or(0) / 1024 + 1, s(&f, "id")));
-            }
-        }
-        Ok(out)
-    }
-
-    pub async fn attachment(st: &Shared, a: &Account, args: &Value) -> Result<(String, Vec<u8>), String> {
-        let (id, aid) = (s(args, "id"), s(args, "attachment_id"));
-        let v = api(st, a, "GET", &format!("{BASE}/messages/{}/attachments/{}", enc(&id), enc(&aid)), &[], None).await?;
-        let bytes = B64.decode(s(&v, "contentBytes")).map_err(|_| "That attachment can't be downloaded (it may be a linked file or an attached email)".to_string())?;
-        Ok((s(&v, "name"), bytes))
-    }
-
-    pub async fn reply_info(st: &Shared, a: &Account, id: &str) -> Result<ReplyInfo, String> {
-        let m = api(st, a, "GET", &format!("{BASE}/messages/{}?$select=subject,from,replyTo,conversationId", enc(id)), &[], None)
-            .await
-            .map_err(|e| format!("Couldn't find the email you're replying to: {e}"))?;
-        let reply = m.get("replyTo").and_then(Value::as_array).and_then(|l| l.first()).map(addr).unwrap_or_else(|| m.get("from").map(addr).unwrap_or_default());
-        Ok(ReplyInfo { subject: s(&m, "subject"), reply_address: reply, thread_id: s(&m, "conversationId"), message_id: id.to_string(), references: String::new() })
-    }
-
-    pub async fn send(st: &Shared, a: &Account, o: &Outgoing, draft: bool) -> Result<String, String> {
-        let body = json!({"contentType": "Text", "content": o.body});
-        // Make a draft first (a reply keeps the conversation and quotes the original), then send it.
-        let d = if o.reply_to.is_empty() {
-            api(st, a, "POST", &format!("{BASE}/messages"), &[], Some(json!({
-                "subject": o.subject, "body": body, "toRecipients": recips(&o.to), "ccRecipients": recips(&o.cc), "bccRecipients": recips(&o.bcc),
-            }))).await?
-        } else {
-            let d = api(st, a, "POST", &format!("{BASE}/messages/{}/createReply", enc(&o.reply_to)), &[], Some(json!({"comment": o.body}))).await?;
-            let mut patch = json!({"toRecipients": recips(&o.to), "subject": o.subject});
-            if !o.cc.is_empty() { patch["ccRecipients"] = recips(&o.cc); }
-            if !o.bcc.is_empty() { patch["bccRecipients"] = recips(&o.bcc); }
-            api(st, a, "PATCH", &format!("{BASE}/messages/{}", enc(&s(&d, "id"))), &[], Some(patch)).await?;
-            d
-        };
-        let did = s(&d, "id");
-        for (name, mime, bytes) in &o.files {
-            api(st, a, "POST", &format!("{BASE}/messages/{}/attachments", enc(&did)), &[], Some(json!({
-                "@odata.type": "#microsoft.graph.fileAttachment", "name": name, "contentType": mime, "contentBytes": B64.encode(bytes),
-            }))).await?;
-        }
-        if !draft {
-            api(st, a, "POST", &format!("{BASE}/messages/{}/send", enc(&did)), &[], None).await?;
-        }
-        Ok(format!("id {did}"))
-    }
-
-    pub async fn subjects(st: &Shared, a: &Account, ids: &[String]) -> Vec<String> {
-        let mut out = vec![];
-        for id in ids.iter().take(10) {
-            if let Ok(m) = api(st, a, "GET", &format!("{BASE}/messages/{}?$select=subject,from", enc(id)), &[], None).await {
-                out.push(format!("{} · {}", m.get("from").map(addr).unwrap_or_default(), s(&m, "subject")));
-            }
-        }
-        if ids.len() > 10 {
-            out.push(format!("…and {} more", ids.len() - 10));
-        }
-        out
-    }
-
-    pub async fn update(st: &Shared, a: &Account, ids: &[String], args: &Value) -> Result<String, String> {
-        if !list(args, "add_labels").is_empty() || !list(args, "remove_labels").is_empty() {
-            return Err("Labels are a Gmail feature; Outlook accounts can be marked read, flagged (star), archived or trashed".into());
-        }
-        let mut patch = json!({});
-        let mut done = vec![];
-        if let Some(r) = flag(args, "read") {
-            patch["isRead"] = json!(r);
-            done.push(if r { "marked read" } else { "marked unread" });
-        }
-        if let Some(f) = flag(args, "star") {
-            patch["flag"] = json!({"flagStatus": if f { "flagged" } else { "notFlagged" }});
-            done.push(if f { "flagged" } else { "unflagged" });
-        }
-        let dest = if flag(args, "trash") == Some(true) { Some("deleteditems") } else if flag(args, "archive") == Some(true) { Some("archive") } else { None };
-        if dest == Some("deleteditems") { done.push("moved to the trash") } else if dest.is_some() { done.push("archived") }
-        if done.is_empty() {
-            return Err("Say what to change (read, archive, star or trash)".into());
-        }
-        for id in ids {
-            if patch.as_object().map_or(false, |o| !o.is_empty()) {
-                api(st, a, "PATCH", &format!("{BASE}/messages/{}", enc(id)), &[], Some(patch.clone())).await?;
-            }
-            if let Some(d) = dest {
-                api(st, a, "POST", &format!("{BASE}/messages/{}/move", enc(id)), &[], Some(json!({"destinationId": d}))).await?;
-            }
-        }
-        Ok(format!("{} email(s) {}.", ids.len(), done.join(", ")))
-    }
-
-}
-
-/// An RFC 5322 email (for Gmail), with attachments when there are any.
-fn mime(from_addr: &str, from_name: &str, o: &Outgoing, orig: Option<&ReplyInfo>) -> String {
-    fn word(s: &str) -> String {
-        if s.is_ascii() && !s.contains(['\r', '\n']) { s.to_string() } else { format!("=?UTF-8?B?{}?=", B64.encode(s.as_bytes())) }
-    }
-    fn wrap(b64: &str) -> String {
-        b64.as_bytes().chunks(76).map(|c| String::from_utf8_lossy(c).into_owned()).collect::<Vec<_>>().join("\r\n")
-    }
-    let clean = |s: &str| s.replace(['\r', '\n'], " ");
-    let mut h = String::new();
-    h.push_str(&if from_name.is_empty() { format!("From: {from_addr}\r\n") } else { format!("From: {} <{from_addr}>\r\n", word(from_name)) });
-    h.push_str(&format!("To: {}\r\n", clean(&o.to.join(", "))));
-    if !o.cc.is_empty() {
-        h.push_str(&format!("Cc: {}\r\n", clean(&o.cc.join(", "))));
-    }
-    if !o.bcc.is_empty() {
-        h.push_str(&format!("Bcc: {}\r\n", clean(&o.bcc.join(", "))));
-    }
-    h.push_str(&format!("Subject: {}\r\n", word(&clean(&o.subject))));
-    if let Some(r) = orig {
-        if !r.message_id.is_empty() {
-            h.push_str(&format!("In-Reply-To: {}\r\nReferences: {}\r\n", clean(&r.message_id), clean(&r.references)));
-        }
-    }
-    h.push_str("MIME-Version: 1.0\r\n");
-    let text = wrap(&B64.encode(o.body.replace("\r\n", "\n").replace('\n', "\r\n").as_bytes()));
-    if o.files.is_empty() {
-        h.push_str("Content-Type: text/plain; charset=\"UTF-8\"\r\nContent-Transfer-Encoding: base64\r\n\r\n");
-        h.push_str(&text);
-        return h;
-    }
-    let boundary = format!("oBot-{}", random_token(24));
-    h.push_str(&format!("Content-Type: multipart/mixed; boundary=\"{boundary}\"\r\n\r\n"));
-    h.push_str(&format!("--{boundary}\r\nContent-Type: text/plain; charset=\"UTF-8\"\r\nContent-Transfer-Encoding: base64\r\n\r\n{text}\r\n"));
-    for (name, mime, bytes) in &o.files {
-        let n = word(name).replace('"', "");
-        h.push_str(&format!(
-            "--{boundary}\r\nContent-Type: {mime}; name=\"{n}\"\r\nContent-Disposition: attachment; filename=\"{n}\"\r\nContent-Transfer-Encoding: base64\r\n\r\n{}\r\n",
-            wrap(&B64.encode(bytes))
-        ));
-    }
-    h.push_str(&format!("--{boundary}--\r\n"));
-    h
-}
+pub fn tool_definitions() -> Vec<Value> { crate::email::tool_definitions() }
+pub fn waits_for_user(name: &str) -> bool { crate::email::waits_for_user(name) }
+pub fn is_tool(name: &str) -> bool { crate::email::is_tool(name) }
+pub async fn tool(st: &Shared, bot: &Bot, name: &str, args: &Value) -> Result<String, String> { crate::email::tool(st, bot, name, args).await }
+pub fn html_to_text(html: &str) -> String { crate::email::html_to_text(html) }
 
 // ------------------------------------------------------------------ the sign-in page
 
@@ -1490,6 +790,8 @@ pub fn landing_page(ok: bool, text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use super::*;
 
     #[test]
@@ -1502,19 +804,82 @@ mod tests {
         assert!(loopback_redirect("http://127.0.0.1.evil.com:1/oauth/callback").is_none());
     }
 
-    #[test]
-    fn html_text() {
-        let t = html_to_text("<html><head><style>p{color:red}</style></head><body><p>Hi&nbsp;Ann,</p><div>See <b>you</b> &amp; Bob</div><script>x()</script></body></html>");
-        assert_eq!(t, "Hi Ann,\n\nSee you & Bob");
+    #[tokio::test]
+    async fn oauth_refresh_singleflight_deduplicates_concurrent_callers() {
+        let dir = std::env::temp_dir().join(format!("obot-acct-sf-{}", new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let st = crate::state::test_state(&dir);
+        let acct_id = format!("sf-{}", new_id());
+        st.config.write().await.accounts.push(Account {
+            id: acct_id.clone(), provider: "microsoft".into(), email: "sam@example.com".into(), refresh_token: "rt-initial".into(), ..Default::default()
+        });
+        st.save_config().await.unwrap();
+
+        let refresh_calls = Arc::new(AtomicUsize::new(0));
+        let mut tasks = vec![];
+        for _ in 0..8 {
+            let (st, id, calls) = (st.clone(), acct_id.clone(), refresh_calls.clone());
+            tasks.push(tokio::spawn(async move {
+                access_token_with(&st, &id, false, None, move |acct, _| async move {
+                    let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    assert_eq!(acct.refresh_token, "rt-initial");
+                    Ok(json!({"access_token": format!("access-{n}"), "refresh_token": format!("rt-rotated-{n}"), "expires_in": 3600}))
+                }).await
+            }));
+        }
+        let mut tokens = vec![];
+        for t in tasks { tokens.push(t.await.unwrap().unwrap()); }
+        assert_eq!(refresh_calls.load(Ordering::SeqCst), 1, "concurrent refresh must run exactly once");
+        assert!(tokens.iter().all(|t| t == "access-1"));
+        assert_eq!(st.config.read().await.accounts[0].refresh_token, "rt-rotated-1");
+
+        let mut retry_tasks = vec![];
+        for _ in 0..6 {
+            let (st, id, calls) = (st.clone(), acct_id.clone(), refresh_calls.clone());
+            retry_tasks.push(tokio::spawn(async move {
+                access_token_with(&st, &id, false, Some("access-1"), move |acct, _| async move {
+                    let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    assert_eq!(acct.refresh_token, "rt-rotated-1");
+                    Ok(json!({"access_token": format!("access-{n}"), "refresh_token": format!("rt-rotated-{n}"), "expires_in": 3600}))
+                }).await
+            }));
+        }
+        for t in retry_tasks { assert_eq!(t.await.unwrap().unwrap(), "access-2"); }
+        assert_eq!(refresh_calls.load(Ordering::SeqCst), 2, "concurrent 401 retries must also singleflight");
+        assert_eq!(st.config.read().await.accounts[0].refresh_token, "rt-rotated-2");
+
+        forget_token(&acct_id);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn mime_message() {
-        let o = Outgoing { to: vec!["a@x.com".into()], cc: vec![], bcc: vec![], subject: "Héllo".into(), body: "Line1\nLine2".into(), reply_to: String::new(), files: vec![("r.txt".into(), "text/plain".into(), b"hi".to_vec())] };
-        let m = mime("me@x.com", "Me", &o, None);
-        assert!(m.contains("Subject: =?UTF-8?B?"));
-        assert!(m.contains("multipart/mixed"));
-        assert!(m.contains("filename=\"r.txt\""));
-        assert!(m.contains(&B64.encode("Line1\r\nLine2")));
+    #[tokio::test]
+    async fn rotated_refresh_token_propagates_save_error() {
+        let dir = std::env::temp_dir().join(format!("obot-acct-save-err-{}", new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let st = crate::state::test_state(&dir);
+        let acct_id = format!("save-err-{}", new_id());
+        st.config.write().await.accounts.push(Account {
+            id: acct_id.clone(),
+            provider: "microsoft".into(),
+            email: "sam@example.com".into(),
+            refresh_token: "rt-1".into(),
+            ..Default::default()
+        });
+        // Make config_path a directory so atomic rename onto it fails!
+        std::fs::create_dir_all(&st.config_path).unwrap();
+
+        let err = access_token_with(&st, &acct_id, false, None, |_, _| async {
+            Ok(json!({ "access_token": "tok-new", "refresh_token": "rt-2", "expires_in": 3600 }))
+        })
+        .await
+        .unwrap_err();
+        assert!(err.contains("Couldn't save refreshed sign-in"), "unexpected error: {err}");
+        // In-memory config must NOT be mutated if disk save failed.
+        assert_eq!(st.config.read().await.accounts[0].refresh_token, "rt-1");
+
+        forget_token(&acct_id);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
