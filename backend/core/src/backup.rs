@@ -688,11 +688,13 @@ mod tests {
             kind: String::new(),
             members: vec![],
         };
+        let expected = PathBuf::from("/Users/sean/oBot").join("Life Admin");
+        let expected2 = PathBuf::from("/Users/sean/oBot").join("Life Admin 2");
         let got = local_workdir("/Users/sean/oBot", &bot, &[]);
-        assert_eq!(got, "/Users/sean/oBot/Life Admin");
+        assert_eq!(got, expected.to_string_lossy());
         // This computer already has a Bot working in that folder: the moved one gets its own.
-        let got = local_workdir("/Users/sean/oBot", &bot, &["/Users/sean/oBot/Life Admin".into()]);
-        assert_eq!(got, "/Users/sean/oBot/Life Admin 2");
+        let got = local_workdir("/Users/sean/oBot", &bot, &[expected.to_string_lossy().into_owned()]);
+        assert_eq!(got, expected2.to_string_lossy());
     }
 
     #[test]

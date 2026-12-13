@@ -417,10 +417,10 @@ mod tests {
         let closed = at("(deny file-read* (regex #\"^/Users/sam/\"))");
         assert!(at("(deny file-write* (subpath \"/\"))") < at("(allow file-read* file-write* (subpath \"/Users/sam/oBot\"))"));
         assert!(closed < at("(allow file-read* file-write* (subpath \"/Users/sam/Code/site\"))"));
-        assert!(closed < at("(allow file-read* (subpath \"/Users/sam/.cargo\"))"));
+        assert!(closed < at(&format!("(allow file-read* (subpath {}))", sb_quote(&home.join(".cargo")))));
         assert!(closed < at("(allow file-read* (subpath \"/Users/sam/.hermes/node\"))"));
-        assert!(at("(allow file-read* file-write* (subpath \"/Users/sam/Code/site\"))") < at("(deny file-read* file-write* (subpath \"/Users/sam/.ssh\"))"));
-        assert!(p.contains("(deny file-read* file-write* (subpath \"/Users/sam/.cargo/credentials.toml\"))"));
+        assert!(at("(allow file-read* file-write* (subpath \"/Users/sam/Code/site\"))") < at(&format!("(deny file-read* file-write* (subpath {}))", sb_quote(&home.join(".ssh")))));
+        assert!(p.contains(&format!("(deny file-read* file-write* (subpath {}))", sb_quote(&home.join(".cargo/credentials.toml")))));
         assert!(p.contains("(deny appleevent-send)") && p.contains("com.apple.coreservices.launchservicesd"));
         assert!(p.contains("(allow file-read-metadata (literal \"/Users/sam/Code\"))"));
         assert!(p.trim_end().ends_with("(deny file-read* file-write* (subpath \"/Users/sam/Library/Application Support/oBot\"))"));

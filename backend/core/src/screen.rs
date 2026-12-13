@@ -796,7 +796,10 @@ mod tests {
     use super::*;
 
     fn node(check: &str) -> Value {
-        let out = std::process::Command::new("node").arg("-e").arg(format!("{BROWSER_JS}\n{check}")).output().expect("Node.js required");
+        use std::{io::Write, process::Stdio};
+        let mut child = std::process::Command::new("node").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("Node.js required");
+        child.stdin.take().unwrap().write_all(format!("{BROWSER_JS}\n{check}").as_bytes()).expect("write node stdin");
+        let out = child.wait_with_output().expect("Node.js output");
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         serde_json::from_slice(&out.stdout).expect("JSON from node")
     }

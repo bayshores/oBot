@@ -448,7 +448,7 @@ mod tests {
             assert!(denied(rel), "{rel} must be denied");
         }
         assert!(!deny.iter().any(|p| data_real.join("bots/me/skills-plugin").starts_with(p)), "{deny:?}");
-        assert!(deny.iter().any(|p| p.ends_with("/.ssh")));
+        assert!(deny.iter().any(|p| Path::new(p).ends_with(".ssh")));
         let domains: Vec<&str> = s["network"]["allowedDomains"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
         assert!(domains.contains(&"github.com") && domains.contains(&"*.github.com") && domains.contains(&"*.githubusercontent.com"));
         assert!(!domains.contains(&"*"));
