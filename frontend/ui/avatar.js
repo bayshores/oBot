@@ -12,18 +12,17 @@
  * between them.
  *
  * Plain browser JavaScript. No dependencies, no build step. Load it with
- * <script src="/avatar.js"></script> before app.js. It defines one global:
+ * <script src="/avatar.js"></script> before the UI modules. It defines one global:
  *
  *   window.OBAvatar = {
- *     SHAPES, PICKER_SHAPES, COLORS, STATES,
+ *     COLORS,
  *     defaults(botId)            -> { shape, color }
  *     svg(opts)                  -> string   (still image)
- *     svgUrl(opts)               -> data: URL
  *     mount(el, opts)            -> controller (live, animated)
- *     group(members, size, opts) -> string   (overlapping balls)
- *     badge(kind, opts)          -> string
+ *     group(members, size)       -> string   (overlapping balls)
  *     ink(color)                 -> '#rrggbb' (one colour that represents a skin)
  *     hue(color)                 -> tint name for the chat colours, or null
+ *     isSkin(color)              -> boolean
  *     normalize({shape, color})  -> { shape, color } (old saved values -> current ids)
  *   }
  *
@@ -388,8 +387,26 @@
   const QUIET_IDLE = [['rest', 1]];
   // Every activity the app sends -> one of the playlists above.
   const STATE_MAP = {
-    idle: 'idle', thinking: 'thinking', waiting: 'waiting', attention: 'waiting', blocked: 'waiting',
-    done: 'done', celebrate: 'done', success: 'done', sleeping: 'sleeping', offline: 'sleeping',
+    idle: 'idle',
+    working: 'working',
+    searching: 'working',
+    reading: 'working',
+    writing: 'working',
+    running: 'working',
+    computing: 'working',
+    orbit: 'working',
+    thinking: 'thinking',
+    waking: 'thinking',
+    waiting: 'waiting',
+    attention: 'waiting',
+    blocked: 'waiting',
+    done: 'done',
+    celebrate: 'done',
+    success: 'done',
+    happy: 'done',
+    excited: 'done',
+    sleeping: 'sleeping',
+    offline: 'sleeping',
   };
   const playlistOf = (s) => STATE_MAP[s] || 'working';
   const POSES = { happy: 'happy', surprised: 'wide', wide: 'wide', sleepy: 'closed', closed: 'closed', squint: 'squint' };
@@ -421,11 +438,6 @@
         `<path d="${STAR}" transform="scale(${b.star})" fill="#f5f5f5"/>`;
     }
     return `<circle r="${b.r}" fill="${BADGE_COLORS[k] || BADGE_COLORS.unread}"/>`;
-  }
-  function badge(kind, opts = {}) {
-    const size = opts.avatarSize || 36, b = badgeGeometry(kind), d = (b.r * 2 * size) / 100;
-    const label = { main: 'Main Bot', unread: 'Unread activity', working: 'Working', attention: 'Needs attention', error: 'Error', offline: 'Offline' }[badgeKind(kind)] || '';
-    return `<svg xmlns="${NS}" width="${d.toFixed(2)}" height="${d.toFixed(2)}" viewBox="${-b.r} ${-b.r} ${2 * b.r} ${2 * b.r}" role="img" aria-label="${label}">${badgeInner(kind, b)}</svg>`;
   }
 
   // ===========================================================================
@@ -509,7 +521,7 @@
     const gaze = [0, 0];
     let pointer = null, expr = null, exprUntil = 0;
     let blinkAt = performance.now() + 600 + Math.random() * 2500, blinkT = -1e9, pokeAt = -1;
-    let running = false, visible = true, destroyed = false, timer = 0;
+    let running = false, visible = true, destroyed = false, timer = 0, seenConnected = false;
 
     const draw = () => {
       outer.style.width = `${o.size}px`;
@@ -588,14 +600,25 @@
       }
       return true;
     }
+    function destroy() {
+      if (destroyed) return;
+      destroyed = true;
+      sleep();
+      while (off.length) off.pop()();
+      if (io) io.disconnect();
+      outer.remove();
+    }
     const tick = (now) => {
       if (destroyed || !running) return false;
+      if (!outer.isConnected) { destroy(); return false; }
+      seenConnected = true;
       if (document.hidden) return true;
       if (!step(now)) { running = false; return false; }
       return true;
     };
     function wake() {
       if (destroyed || reduced || running || !visible || document.hidden) return;
+      if (seenConnected && !outer.isConnected) { destroy(); return; }
       running = true;
       ticker.add(tick);
     }
@@ -687,13 +710,7 @@
       },
       blink() { blinkAt = performance.now(); wake(); return this; },
       get state() { return o.state; },
-      destroy() {
-        destroyed = true;
-        sleep();
-        while (off.length) off.pop()();
-        if (io) io.disconnect();
-        outer.remove();
-      },
+      destroy,
     };
   }
 
@@ -703,20 +720,14 @@
 
   const ALL_SKINS = [...SOLIDS.map((s) => s[0]), ...PATTERN_INFO.map((s) => s[0])];
   const api = {
-    SHAPES: ['ball'],
-    PICKER_SHAPES: ['ball'],
     /** Every skin: { id, label, ink, hue, kind: 'solid' | 'pattern' } */
     COLORS: ALL_SKINS.map((id) => ({ ...SKIN[id] })),
-    STATES: Object.keys(PLAYLIST),
     defaults,
     svg,
-    svgUrl: (opts) => `data:image/svg+xml,${encodeURIComponent(svg(opts))}`,
     mount,
     group,
-    badge,
     ink: (color) => SKIN[normColor(color)].ink,
     hue: (color) => SKIN[normColor(color)].hue,
-    label: (color) => SKIN[normColor(color)].label,
     isSkin,
     normalize: ({ color } = {}) => ({ shape: 'ball', color: normColor(color) }),
   };
