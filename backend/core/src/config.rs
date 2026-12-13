@@ -180,7 +180,7 @@ impl Config {
             match serde_json::from_str::<Config>(&text) {
                 Ok(c) => c,
                 Err(e) => {
-                    let name = path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
+                    let name = path.file_name().map(|n| n.to_string_lossy()).unwrap_or(std::borrow::Cow::Borrowed("config.json"));
                     let backup = path.with_file_name(format!("{name}.corrupt-{}", crate::util::now_ms()));
                     let _ = crate::util::write_private_atomic(&backup, text.as_bytes());
                     anyhow::bail!(
