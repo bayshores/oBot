@@ -12,3 +12,15 @@ opt-level = 3
 lto = "thin"
 codegen-units = 4
 strip = true
+
+[workspace.lints.rust]
+# Prevent silently ignoring fallible saves, DB writes, or security checks.
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+# Block Tokio lock deadlocks and dropped unpolled futures; flag leftover debug code.
+await_holding_lock = "deny"
+let_underscore_future = "deny"
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"

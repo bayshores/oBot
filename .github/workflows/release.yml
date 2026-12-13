@@ -32,7 +32,24 @@ jobs:
           [ "v$v" = "$GITHUB_REF_NAME" ] || { echo "::error::Tag $GITHUB_REF_NAME doesn't match version $v in Cargo.toml"; exit 1; }
           [ -n "$TAURI_SIGNING_PRIVATE_KEY" ] || { echo "::error::The TAURI_SIGNING_PRIVATE_KEY secret is missing (see docs/releasing.md)"; exit 1; }
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Check JS syntax
+        shell: bash
+        run: |
+          set -euo pipefail
+          while IFS= read -r -d '' f; do
+            node --check "$f"
+          done < <(find frontend/ui -name vendor -type d -prune -o -name '*.js' -type f -print0)
+          node --check backend/core/src/browser.js
+      - name: Lint Rust (clippy)
+        run: cargo clippy --workspace --all-targets
+      - name: Run tests & guardrails
+        run: cargo test --workspace
       - name: Build obot-server
         run: cargo build --release -p obot-server
       - name: Sign it with the update key
@@ -63,7 +80,24 @@ jobs:
             [ -n "${!s}" ] || { echo "::error::The $s secret is missing (see docs/releasing.md)"; exit 1; }
           done
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Check JS syntax
+        shell: bash
+        run: |
+          set -euo pipefail
+          while IFS= read -r -d '' f; do
+            node --check "$f"
+          done < <(find frontend/ui -name vendor -type d -prune -o -name '*.js' -type f -print0)
+          node --check backend/core/src/browser.js
+      - name: Lint Rust (clippy)
+        run: cargo clippy --workspace --all-targets
+      - name: Run tests & guardrails
+        run: cargo test --workspace
       # Tauri imports the certificate, signs the app, has Apple notarize it and makes the update files.
       - name: Build, sign and notarize the app
         working-directory: frontend/desktop

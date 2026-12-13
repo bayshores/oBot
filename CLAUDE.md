@@ -42,7 +42,8 @@ Applies to the backend and the UI/UX alike. Plans follow it too.
 ## Before you commit
 
 ```bash
-cargo check --workspace
-node --check frontend/ui/app.js && node --check frontend/ui/avatar.js
+cargo clippy --workspace --all-targets
+cargo test --workspace
+find frontend/ui -name vendor -type d -prune -o -name '*.js' -type f -print0 | xargs -0 -n 1 node --check && node --check backend/core/src/browser.js
 git status   # nothing unexpected (no screenshots, no temp files)
 ```

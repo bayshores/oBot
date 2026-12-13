@@ -4,6 +4,7 @@ name: build
 on:
   push:
     branches: [main]
+  pull_request:
   workflow_dispatch:
 
 jobs:
@@ -24,7 +25,24 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Check JS syntax
+        shell: bash
+        run: |
+          set -euo pipefail
+          while IFS= read -r -d '' f; do
+            node --check "$f"
+          done < <(find frontend/ui -name vendor -type d -prune -o -name '*.js' -type f -print0)
+          node --check backend/core/src/browser.js
+      - name: Lint Rust (clippy)
+        run: cargo clippy --workspace --all-targets
+      - name: Run tests & guardrails
+        run: cargo test --workspace
       - name: Install Tauri CLI
         run: cargo install tauri-cli --version "^2" --locked
       - name: Build obot-server
