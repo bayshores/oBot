@@ -59,8 +59,8 @@ async fn check(state: &Shared) {
         let Ok(mems) = state.db.memories_for(&b.id) else { continue };
         let own = mems.iter().filter(|m| m.bot_id.is_some()).count();
         let count = if main { mems.len() } else { own };
-        state.db.kv_set(&last_key(&b.id), &now.to_string());
         if count < MIN_FACTS && !import_due {
+            state.db.kv_set(&last_key(&b.id), &now.to_string());
             continue;
         }
         // A copy first, in case the Bot deletes something it shouldn't.
@@ -70,6 +70,8 @@ async fn check(state: &Shared) {
         }
         crate::runner::add_event(state, &b.id, "Tidying up memories", json!({"kind": "memory-tidy"}));
         crate::runner::enqueue(state, &b.id, prompt(main)).await;
+        // Persist last_key only after backup() and enqueue() have both succeeded.
+        state.db.kv_set(&last_key(&b.id), &now.to_string());
         // One Bot per hour, so several tidy-ups don't run at once.
         return;
     }
@@ -83,7 +85,8 @@ fn backup(state: &Shared, bot_id: &str, mems: &[crate::db::Memory]) -> anyhow::R
         .iter()
         .map(|m| json!({"id": m.id, "about": if m.bot_id.is_some() { "me" } else { "user" }, "tier": m.tier, "text": m.text, "created_at": m.created_at}))
         .collect();
-    std::fs::write(dir.join("memory-backup.json"), serde_json::to_vec_pretty(&json!({"saved_at": now_ms(), "memories": rows}))?)?;
+    let bytes = serde_json::to_vec_pretty(&json!({"saved_at": now_ms(), "memories": rows}))?;
+    crate::util::write_private_atomic(&dir.join("memory-backup.json"), &bytes)?;
     Ok(())
 }
 
@@ -172,6 +175,43 @@ mod tests {
         st.db.kv_set(&super::last_key(&b.id), "123");
         super::schedule_once(&st);
         assert_eq!(st.db.kv_get(&super::last_key(&b.id)).unwrap(), "123");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[tokio::test]
+    async fn backup_writes_private_file_and_failure_does_not_advance_last_key() {
+        let d = std::env::temp_dir().join(format!("ob-tidy-priv-{}", crate::util::new_id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let st = crate::state::test_state(&d);
+        st.config.write().await.workspace_root = d.join("work").to_string_lossy().into();
+        let b = crate::bots::create(&st, &crate::bots::NewBot { name: "B".into(), ..Default::default() }).await.unwrap();
+        for i in 0..super::MIN_FACTS {
+            st.db
+                .add_memory(&crate::db::Memory {
+                    id: format!("m{i}"),
+                    bot_id: Some(b.id.clone()),
+                    text: format!("fact {i}"),
+                    created_at: i as i64,
+                    tier: crate::db::PROFILE.into(),
+                })
+                .unwrap();
+        }
+        // Make `<data_dir>/bots` a regular file so backup() fails.
+        std::fs::write(d.join("bots"), b"not-a-dir").unwrap();
+        super::check(&st).await;
+        assert_eq!(st.db.kv_get(&super::last_key(&b.id)), None, "last_key must not advance when backup fails");
+
+        // Now remove the blocker and verify backup() creates a 0o600 file.
+        std::fs::remove_file(d.join("bots")).unwrap();
+        let mems = st.db.memories_for(&b.id).unwrap();
+        super::backup(&st, &b.id, &mems).unwrap();
+        let p = d.join("bots").join(&b.id).join("memory-backup.json");
+        assert!(p.is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 }

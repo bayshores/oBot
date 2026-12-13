@@ -9,12 +9,14 @@
 //! - Logins can be imported from a password manager's CSV export (the app reads the file and sends
 //!   the rows; `import` decides which are new).
 
+use std::collections::HashSet;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::config::Config;
 use crate::state::Shared;
-use crate::util::{new_id, now_ms, truncate_chars};
+use crate::util::{bot_allowed, new_id, now_ms, truncate_chars};
 
 pub const MAX_LOGINS: usize = 2000;
 pub const MAX_CONTACTS: usize = 50;
@@ -114,17 +116,13 @@ pub fn site_allowed(sites: &[String], host: &str) -> bool {
     sites.iter().any(|s| host == s || host.ends_with(&format!(".{s}")))
 }
 
-fn may_use(bots: &Option<Vec<String>>, bot_id: &str) -> bool {
-    bots.as_ref().is_none_or(|ids| ids.iter().any(|i| i == bot_id))
-}
-
 /// Logins a Bot may use (ones whose password can be decrypted on this computer).
 pub fn for_bot<'a>(cfg: &'a Config, bot_id: &str) -> Vec<&'a Login> {
-    cfg.logins.iter().filter(|l| may_use(&l.bots, bot_id) && !crate::vault::is_locked(&l.password)).collect()
+    cfg.logins.iter().filter(|l| bot_allowed(&l.bots, bot_id) && !crate::vault::is_locked(&l.password)).collect()
 }
 
 pub fn contacts_for<'a>(cfg: &'a Config, bot_id: &str) -> Vec<&'a Contact> {
-    cfg.contacts.iter().filter(|c| may_use(&c.bots, bot_id)).collect()
+    cfg.contacts.iter().filter(|c| bot_allowed(&c.bots, bot_id)).collect()
 }
 
 /// What the app may see of a login: everything but the password.
@@ -297,8 +295,12 @@ pub struct ImportRow {
 /// Check rows of a password export. With `apply`, add the ready ones (up to the Vault's limit).
 /// Returns {ready, duplicates, errors, skipped_full, items:[{row, title, username, status, error?}]}.
 pub fn import(cfg: &mut Config, rows: &[ImportRow], apply: bool) -> Value {
-    let mut seen: Vec<(String, String)> = cfg.logins.iter().flat_map(|l| l.sites.iter().map(move |s| (s.clone(), l.username.clone()))).collect();
-    let (mut ready, mut dupes, mut errors, mut full) = (0, 0, 0, 0);
+    let mut seen: HashSet<(String, String)> = cfg
+        .logins
+        .iter()
+        .flat_map(|l| l.sites.iter().map(move |s| (s.clone(), l.username.clone())))
+        .collect();
+    let (mut ready, mut dupes, mut errors, mut full) = (0usize, 0usize, 0usize, 0usize);
     let mut items = vec![];
     for (i, r) in rows.iter().enumerate() {
         let site = normalize_site(&r.url);
@@ -318,28 +320,31 @@ pub fn import(cfg: &mut Config, rows: &[ImportRow], apply: bool) -> Value {
             errors += 1;
             items.push(json!({"row": i, "title": title, "username": username, "status": "error", "error": p}));
             continue;
-        } else if seen.iter().any(|(s, u)| site.as_ref().is_ok_and(|x| x == s) && *u == username) {
-            dupes += 1;
-            "duplicate"
-        } else if cfg.logins.len() >= MAX_LOGINS {
-            full += 1;
-            "full"
         } else {
-            ready += 1;
-            let site = site.clone().unwrap_or_default();
-            seen.push((site.clone(), username.clone()));
-            if apply {
-                cfg.logins.push(Login {
-                    id: new_id(),
-                    sites: vec![site],
-                    username: username.clone(),
-                    password: r.password.clone(),
-                    hints: String::new(),
-                    bots: None,
-                    updated_at: now_ms(),
-                });
+            let site_str = site.unwrap_or_default();
+            let key = (site_str.clone(), username.clone());
+            if seen.contains(&key) {
+                dupes += 1;
+                "duplicate"
+            } else if cfg.logins.len() + if apply { 0 } else { ready } >= MAX_LOGINS {
+                full += 1;
+                "full"
+            } else {
+                ready += 1;
+                seen.insert(key);
+                if apply {
+                    cfg.logins.push(Login {
+                        id: new_id(),
+                        sites: vec![site_str],
+                        username: username.clone(),
+                        password: r.password.clone(),
+                        hints: String::new(),
+                        bots: None,
+                        updated_at: now_ms(),
+                    });
+                }
+                "ready"
             }
-            "ready"
         };
         items.push(json!({"row": i, "title": title, "username": username, "status": status}));
     }
@@ -553,6 +558,15 @@ mod tests {
         assert_eq!(cfg.logins.len(), 1);
         let again = import(&mut cfg, &rows, false);
         assert_eq!(again["duplicates"].as_i64(), Some(2), "already in the vault");
+
+        // Preview (apply = false) must accurately count skipped_full when approaching MAX_LOGINS.
+        while cfg.logins.len() < MAX_LOGINS - 1 {
+            let n = cfg.logins.len();
+            cfg.logins.push(Login { id: format!("l{n}"), sites: vec![format!("s{n}.example.com")], username: "u".into(), password: "p".into(), ..Default::default() });
+        }
+        let near_full = vec![row("https://new1.example.com", "u", "pw"), row("https://new2.example.com", "u", "pw")];
+        let preview_full = import(&mut cfg, &near_full, false);
+        assert_eq!((preview_full["ready"].as_i64(), preview_full["skipped_full"].as_i64()), (Some(1), Some(1)));
     }
 
     #[test]

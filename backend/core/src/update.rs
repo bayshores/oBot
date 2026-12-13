@@ -61,14 +61,15 @@ fn public_key() -> String {
 }
 
 fn agent() -> ureq::Agent {
-    ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(10)).timeout(Duration::from_secs(300)).user_agent("oBot").build()
+    crate::util::http_agent_with_timeout(Duration::from_secs(10), Duration::from_secs(300))
 }
 
 /// Ask GitHub for the newest release.
 pub fn latest() -> Result<Release, String> {
     let url = format!("{}/repos/{REPO}/releases/latest", api_base());
-    let v: Value = agent()
+    let v: Value = crate::util::http_agent()
         .get(&url)
+        .set("User-Agent", "oBot")
         .set("Accept", "application/vnd.github+json")
         .call()
         .map_err(|e| format!("Couldn't check for updates: {e}"))?
@@ -154,7 +155,7 @@ pub fn install(current: &str) -> Result<String, String> {
     let (url, sig_url) = r.program.clone().unwrap_or_default();
     let get = |u: &str| -> Result<Vec<u8>, String> {
         let mut buf = Vec::new();
-        let resp = agent().get(u).call().map_err(|e| format!("Couldn't download the update: {e}"))?;
+        let resp = agent().get(u).set("User-Agent", "oBot").call().map_err(|e| format!("Couldn't download the update: {e}"))?;
         std::io::Read::read_to_end(&mut std::io::Read::take(resp.into_reader(), 512 << 20), &mut buf).map_err(|e| format!("Couldn't download the update: {e}"))?;
         Ok(buf)
     };

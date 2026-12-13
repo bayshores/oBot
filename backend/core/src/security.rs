@@ -14,9 +14,8 @@ use std::path::Path;
 
 use axum::http::{header, HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
-use crate::util::{now_ms, random_token};
+use crate::util::{now_ms, random_token, write_private_atomic};
 
 pub const PAIR_CODE_TTL_MS: i64 = 10 * 60 * 1000;
 pub const PAIR_CODE_MAX_TRIES: u32 = 5;
@@ -56,8 +55,7 @@ pub fn device_label(d: &Device) -> String {
 }
 
 pub fn sha256_hex(s: &str) -> String {
-    let d = Sha256::digest(s.as_bytes());
-    d.iter().map(|b| format!("{b:02x}")).collect()
+    crate::util::sha256_hex(s.as_bytes())
 }
 
 pub fn constant_eq(a: &str, b: &str) -> bool {
@@ -75,6 +73,8 @@ pub fn new_device_token() -> String {
 /// server (two different programs) share it.
 #[derive(Serialize, Deserialize, Default)]
 struct PairFile {
+    #[serde(default)]
+    salt: String,
     code_hash: String,
     expires_at: i64,
     tries: u32,
@@ -88,15 +88,12 @@ fn pair_path(data_dir: &Path) -> std::path::PathBuf {
     data_dir.join("pairing.json")
 }
 
-fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, bytes)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+fn hash_pair_code(salt: &str, code: &str) -> String {
+    if salt.is_empty() {
+        sha256_hex(code)
+    } else {
+        sha256_hex(&format!("{salt}:{code}"))
     }
-    std::fs::rename(&tmp, path)
 }
 
 /// Make a new 6-digit pairing code (replaces any older one). Returns (code, expires_at ms).
@@ -104,10 +101,10 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 pub fn new_pairing_code(data_dir: &Path, owner: bool) -> anyhow::Result<(String, i64)> {
     use rand::Rng;
     let code = format!("{:06}", rand::rngs::OsRng.gen_range(0..1_000_000u32));
+    let salt = random_token(16);
     let expires_at = now_ms() + PAIR_CODE_TTL_MS;
-    let f = PairFile { code_hash: sha256_hex(&code), expires_at, tries: 0, owner };
-    std::fs::create_dir_all(data_dir)?;
-    write_private(&pair_path(data_dir), &serde_json::to_vec(&f)?)?;
+    let f = PairFile { code_hash: hash_pair_code(&salt, &code), salt, expires_at, tries: 0, owner };
+    write_private_atomic(&pair_path(data_dir), &serde_json::to_vec(&f)?)?;
     Ok((code, expires_at))
 }
 
@@ -132,7 +129,7 @@ pub fn check_pairing_code(data_dir: &Path, code: &str) -> PairCheck {
         return PairCheck::NoCode;
     }
     let code: String = code.chars().filter(|c| c.is_ascii_digit()).collect();
-    if constant_eq(&sha256_hex(&code), &f.code_hash) {
+    if constant_eq(&hash_pair_code(&f.salt, &code), &f.code_hash) {
         let _ = std::fs::remove_file(&path);
         return PairCheck::Ok { owner: f.owner };
     }
@@ -141,7 +138,7 @@ pub fn check_pairing_code(data_dir: &Path, code: &str) -> PairCheck {
         let _ = std::fs::remove_file(&path);
         return PairCheck::Wrong { tries_left: 0 };
     }
-    let _ = write_private(&path, &serde_json::to_vec(&f).unwrap_or_default());
+    let _ = write_private_atomic(&path, &serde_json::to_vec(&f).unwrap_or_default());
     PairCheck::Wrong { tries_left: PAIR_CODE_MAX_TRIES - f.tries }
 }
 
@@ -188,14 +185,15 @@ impl RateLimiter {
 }
 
 /// Who is calling, for rate limiting. Behind Tailscale Serve every request comes from
-/// 127.0.0.1, so then we use the first X-Forwarded-For address (only trusted from loopback).
+/// 127.0.0.1, so we trust the rightmost (proxy-appended) X-Forwarded-For address ONLY when the
+/// direct TCP peer is loopback.
 pub fn client_key(peer: Option<SocketAddr>, headers: &HeaderMap) -> String {
     let ip = peer.map(|p| p.ip());
-    if ip.map_or(true, |i| i.is_loopback()) {
+    if ip.is_some_and(|i| i.is_loopback()) {
         if let Some(f) = headers
             .get("x-forwarded-for")
             .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.split(',').next())
+            .and_then(|v| v.rsplit(',').next())
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
@@ -229,7 +227,7 @@ fn is_loopback_name(host: &str) -> bool {
 /// Is the Host header one we expect? Blocks DNS-rebinding tricks, where a web page's own
 /// domain is pointed at this computer.
 pub fn host_allowed(headers: &HeaderMap) -> bool {
-    let Some(h) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else { return true };
+    let Some(h) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else { return false };
     let (host, _) = split_host_port(h.trim());
     let host = host.trim_end_matches('.').to_ascii_lowercase();
     if host.is_empty() || is_loopback_name(&host) || host.parse::<IpAddr>().is_ok() {
@@ -353,5 +351,21 @@ mod tests {
         l.fail("1.2.3.4");
         assert!(l.blocked("1.2.3.4").is_some());
         assert!(l.blocked("5.6.7.8").is_none());
+    }
+
+    #[test]
+    fn client_key_blocks_xff_spoofing_and_missing_peer() {
+        let mut h = HeaderMap::new();
+        h.insert("x-forwarded-for", HeaderValue::from_static("9.9.9.9, 100.64.1.2"));
+        // Behind loopback proxy: take the rightmost (proxy-appended) IP, never the spoofed leftmost.
+        let loopback: SocketAddr = "127.0.0.1:4321".parse().unwrap();
+        assert_eq!(client_key(Some(loopback), &h), "100.64.1.2");
+        // Direct non-loopback peer: ignore XFF completely.
+        let public: SocketAddr = "203.0.113.5:5555".parse().unwrap();
+        assert_eq!(client_key(Some(public), &h), "203.0.113.5");
+        // Missing peer: never trust XFF.
+        assert_eq!(client_key(None, &h), "unknown");
+        // Missing Host header fails closed.
+        assert!(!host_allowed(&HeaderMap::new()));
     }
 }

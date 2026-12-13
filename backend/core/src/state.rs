@@ -1,8 +1,8 @@
 //! Shared server state + helpers to broadcast events to every open UI.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock};
 
 use serde_json::{json, Value};
 use tokio::sync::{broadcast, mpsc, oneshot, Mutex, Notify, RwLock};
@@ -221,14 +221,40 @@ impl AppState {
     }
 
     pub async fn save_config(&self) -> anyhow::Result<()> {
+        let lock = config_save_lock(&self.config_path);
+        let _guard = lock.lock().await;
         let cfg = self.config.read().await.clone();
         cfg.save(&self.config_path)
     }
+
+    /// Transactionally update and persist `config.json`: acquires the per-file save lock, clones
+    /// the current config, runs `f`, writes atomically to disk, and swaps into memory only after
+    /// the disk write succeeds.
+    pub async fn update_config<F, T>(&self, f: F) -> anyhow::Result<T>
+    where
+        F: FnOnce(&mut Config) -> anyhow::Result<T>,
+    {
+        let lock = config_save_lock(&self.config_path);
+        let _guard = lock.lock().await;
+        let mut next = self.config.read().await.clone();
+        let out = f(&mut next)?;
+        next.save(&self.config_path)?;
+        *self.config.write().await = next;
+        Ok(out)
+    }
+}
+
+/// Serializes concurrent config saves and transactional updates per `config.json` path.
+fn config_save_lock(path: &Path) -> Arc<Mutex<()>> {
+    static LOCKS: LazyLock<std::sync::Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = LazyLock::new(Default::default);
+    let mut map = LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+    map.entry(path.to_path_buf()).or_insert_with(|| Arc::new(Mutex::new(()))).clone()
 }
 
 /// A real app state in a scratch folder (for tests).
 #[cfg(test)]
 pub fn test_state(d: &std::path::Path) -> Shared {
+    crate::vault::init_test_key(d);
     let (events, _) = tokio::sync::broadcast::channel(16);
     Arc::new(crate::state::AppState {
         db: crate::db::Db::open(&d.join("obot.db")).unwrap(),

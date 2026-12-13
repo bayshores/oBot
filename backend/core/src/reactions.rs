@@ -21,8 +21,8 @@ fn author(m: &Message) -> Option<String> {
     Some(m.meta.get("speaker").and_then(Value::as_str).unwrap_or(&m.bot_id).to_string())
 }
 
-/// Add or remove one reaction (`by` = "user" or a Bot id). Returns false if nothing changed.
-fn set(st: &Shared, m: &mut Message, emoji: &str, by: &str, on: bool) -> bool {
+/// Add or remove one reaction (`by` = "user" or a Bot id). Returns `Ok(false)` if nothing changed.
+fn set(st: &Shared, m: &mut Message, emoji: &str, by: &str, on: bool) -> Result<bool, String> {
     let mut list: Vec<Value> = m.meta.get("reactions").and_then(Value::as_array).cloned().unwrap_or_default();
     let at = list.iter().position(|r| r["emoji"] == emoji && r["by"] == by);
     match (on, at) {
@@ -30,15 +30,15 @@ fn set(st: &Shared, m: &mut Message, emoji: &str, by: &str, on: bool) -> bool {
         (false, Some(i)) => {
             list.remove(i);
         }
-        _ => return false,
+        _ => return Ok(false),
     }
     if !m.meta.is_object() {
         m.meta = json!({});
     }
     m.meta["reactions"] = json!(list);
-    let _ = st.db.upsert_message(m);
+    st.db.upsert_message(m).map_err(|e| e.to_string())?;
     st.emit_message(false, m);
-    true
+    Ok(true)
 }
 
 fn note_key(chat: &str, bot: &str) -> String {
@@ -62,7 +62,7 @@ pub async fn user_react(st: &Shared, msg_id: &str, emoji: &str, on: bool) -> Res
         return Err("Pick an emoji".into());
     }
     let mut m = st.db.get_message(msg_id).map_err(|e| e.to_string())?.ok_or("No such message")?;
-    if set(st, &mut m, emoji, "user", on) && on {
+    if set(st, &mut m, emoji, "user", on)? && on {
         if let Some(bot) = author(&m) {
             let key = note_key(&m.bot_id, &bot);
             let mut notes = st.db.kv_get(&key).unwrap_or_default();
@@ -132,16 +132,13 @@ pub async fn tool(st: &Shared, me: &Bot, args: &Value) -> Result<String, String>
     let wanted = args.get("message_id").and_then(Value::as_str).unwrap_or("").trim().to_string();
     let mut m = if wanted.is_empty() {
         st.db
-            .list_messages(&chat, None, 100)
-            .unwrap_or_default()
-            .into_iter()
-            .rev()
-            .find(|m| m.role == "user")
+            .last_user_message(&chat)
+            .map_err(|e| e.to_string())?
             .ok_or("There's no message from the user to react to")?
     } else {
         st.db.get_message(&wanted).ok().flatten().filter(|m| m.bot_id == chat && m.role == "user").ok_or("No such message from the user in this chat")?
     };
-    set(st, &mut m, &emoji, &me.id, !remove);
+    set(st, &mut m, &emoji, &me.id, !remove)?;
     Ok(if remove { format!("Took back your {emoji}.") } else { format!("Reacted {emoji} to the user's message.") })
 }
 
@@ -165,5 +162,79 @@ mod tests {
         assert_eq!(reply_note(&r, "f1"), "[oBot: The user is replying to your message \"Try the salmon\".]\n");
         assert!(reply_note(&r, "s2").contains("Food Bot's message"));
         assert!(reply_note(&json!({"who": "You", "bot": null, "quote": "hi"}), "s2").contains("their own message"));
+    }
+
+    #[tokio::test]
+    async fn tool_reacts_to_latest_user_message() {
+        let dir = std::env::temp_dir().join(format!("obot-react-test-{}", crate::util::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let st = crate::state::test_state(&dir);
+        let me = Bot {
+            id: "b1".into(),
+            name: "Bot".into(),
+            color: "violet".into(),
+            shape: "ball".into(),
+            instructions: String::new(),
+            model: String::new(),
+            hidden: false,
+            created_at: 0,
+            updated_at: 0,
+            last_preview: String::new(),
+            unread: 0,
+            running: false,
+            activity: Value::Null,
+            workdir: String::new(),
+            session_id: String::new(),
+            label: String::new(),
+            pinned: false,
+            notifications: true,
+            main: false,
+            conversation_id: String::new(),
+            kind: String::new(),
+            members: vec![],
+        };
+        st.db.upsert_bot(&me).unwrap();
+        st.db
+            .upsert_message(&Message {
+                id: "u1".into(),
+                bot_id: "b1".into(),
+                role: "user".into(),
+                text: "old".into(),
+                html: String::new(),
+                status: "done".into(),
+                meta: json!({}),
+                created_at: 10,
+            })
+            .unwrap();
+        st.db
+            .upsert_message(&Message {
+                id: "u2".into(),
+                bot_id: "b1".into(),
+                role: "user".into(),
+                text: "latest".into(),
+                html: String::new(),
+                status: "done".into(),
+                meta: json!({}),
+                created_at: 20,
+            })
+            .unwrap();
+        st.db
+            .upsert_message(&Message {
+                id: "a1".into(),
+                bot_id: "b1".into(),
+                role: "bot".into(),
+                text: "reply".into(),
+                html: String::new(),
+                status: "done".into(),
+                meta: json!({}),
+                created_at: 30,
+            })
+            .unwrap();
+
+        let out = tool(&st, &me, &json!({"emoji": "👍"})).await.unwrap();
+        assert!(out.contains("👍"));
+        let u2 = st.db.get_message("u2").unwrap().unwrap();
+        assert_eq!(u2.meta["reactions"][0]["emoji"], "👍");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

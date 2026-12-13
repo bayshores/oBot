@@ -5,7 +5,8 @@
 //! goes out from this computer: the phone doesn't need to reach it for the notification to arrive.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::Mutex;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
@@ -48,7 +49,8 @@ pub struct Subscription {
     pub created_at: i64,
 }
 
-/// This computer's VAPID key, made and saved the first time.
+/// This computer's VAPID key, made and saved atomically the first time (double-checked under
+/// `update_config`'s save lock so concurrent callers never overwrite a newly generated key).
 async fn key(st: &Shared) -> Result<ES256KeyPair, String> {
     {
         let cfg = st.config.read().await;
@@ -57,10 +59,17 @@ async fn key(st: &Shared) -> Result<ES256KeyPair, String> {
             return ES256KeyPair::from_bytes(&raw).map_err(|e| e.to_string());
         }
     }
-    let kp = ES256KeyPair::generate();
-    st.config.write().await.push.vapid = B64.encode(kp.to_bytes());
-    st.save_config().await.map_err(|e| e.to_string())?;
-    Ok(kp)
+    st.update_config(|cfg| {
+        if !cfg.push.vapid.is_empty() {
+            let raw = B64.decode(cfg.push.vapid.trim()).map_err(|e| anyhow::anyhow!(e))?;
+            return ES256KeyPair::from_bytes(&raw).map_err(|e| anyhow::anyhow!(e));
+        }
+        let kp = ES256KeyPair::generate();
+        cfg.push.vapid = B64.encode(kp.to_bytes());
+        Ok(kp)
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 /// The public key a phone subscribes with (`applicationServerKey`).
@@ -76,10 +85,10 @@ pub async fn subscribe(st: &Shared, device: Option<String>, sub: &Value) -> Resu
     if !endpoint.starts_with("https://") || endpoint.len() > 2000 || endpoint.parse::<http::Uri>().is_err() {
         return Err("That isn't a push service address".into());
     }
+    crate::util::check_public_url(&endpoint, false)?;
     parse_keys(&p256dh, &auth)?;
     key(st).await?;
-    {
-        let mut cfg = st.config.write().await;
+    st.update_config(|cfg| {
         let subs = &mut cfg.push.subs;
         subs.retain(|s| s.endpoint != endpoint);
         subs.push(Subscription { endpoint, p256dh, auth, device, created_at: now_ms() });
@@ -87,13 +96,19 @@ pub async fn subscribe(st: &Shared, device: Option<String>, sub: &Value) -> Resu
             let extra = subs.len() - MAX_SUBS;
             subs.drain(..extra);
         }
-    }
-    st.save_config().await.map_err(|e| e.to_string())
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 pub async fn unsubscribe(st: &Shared, endpoint: &str) -> Result<(), String> {
-    st.config.write().await.push.subs.retain(|s| s.endpoint != endpoint);
-    st.save_config().await.map_err(|e| e.to_string())
+    st.update_config(|cfg| {
+        cfg.push.subs.retain(|s| s.endpoint != endpoint);
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 /// A removed device gets no more notifications.
@@ -147,8 +162,13 @@ enum Sent {
 }
 
 fn send_one(req: http::Request<Vec<u8>>) -> Sent {
-    let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(15)).build();
-    let mut r = agent.request(req.method().as_str(), &req.uri().to_string());
+    let uri = req.uri().to_string();
+    if let Err(e) = crate::util::check_public_url(&uri, true) {
+        return Sent::Failed(e);
+    }
+    let mut r = crate::util::http_agent()
+        .request(req.method().as_str(), &uri)
+        .timeout(Duration::from_secs(15));
     for (k, v) in req.headers() {
         if let Ok(v) = v.to_str() {
             r = r.set(k.as_str(), v);
@@ -165,7 +185,7 @@ fn send_one(req: http::Request<Vec<u8>>) -> Sent {
     }
 }
 
-/// Send `note` to these phones (all of them if `only` is None). Returns why it failed for any phone.
+/// Send `note` to these phones in parallel (all of them if `only` is None). Returns why it failed for any phone.
 pub async fn send(st: &Shared, note: &Note, only: Option<&str>) -> Result<(), String> {
     let kp = key(st).await?;
     let subs: Vec<Subscription> = st
@@ -193,6 +213,7 @@ pub async fn send(st: &Shared, note: &Note, only: Option<&str>) -> Result<(), St
     let topic: String = note.bot.chars().filter(|c| c.is_ascii_alphanumeric()).take(32).collect();
     let mut errors = vec![];
     let mut gone = vec![];
+    let mut jobs = tokio::task::JoinSet::new();
     for sub in subs {
         let req = match request(&kp, &sub, payload.as_bytes(), &topic, note.urgent) {
             Ok(r) => r,
@@ -201,16 +222,24 @@ pub async fn send(st: &Shared, note: &Note, only: Option<&str>) -> Result<(), St
                 continue;
             }
         };
-        match tokio::task::spawn_blocking(move || send_one(req)).await {
-            Ok(Sent::Ok) => {}
-            Ok(Sent::Gone) => gone.push(sub.endpoint),
-            Ok(Sent::Failed(e)) => errors.push(e),
+        let endpoint = sub.endpoint;
+        jobs.spawn_blocking(move || (endpoint, send_one(req)));
+    }
+    while let Some(res) = jobs.join_next().await {
+        match res {
+            Ok((_, Sent::Ok)) => {}
+            Ok((endpoint, Sent::Gone)) => gone.push(endpoint),
+            Ok((_, Sent::Failed(e))) => errors.push(e),
             Err(e) => errors.push(e.to_string()),
         }
     }
     if !gone.is_empty() {
-        st.config.write().await.push.subs.retain(|s| !gone.contains(&s.endpoint));
-        let _ = st.save_config().await;
+        let _ = st
+            .update_config(|cfg| {
+                cfg.push.subs.retain(|s| !gone.contains(&s.endpoint));
+                Ok(())
+            })
+            .await;
         if only.is_some() {
             return Err("This device's notifications were turned off in its settings. Turn them on again here.".into());
         }
@@ -227,24 +256,70 @@ fn unread_total(st: &Shared) -> i64 {
 
 // ---------------------------------------------------------------- when to notify
 
-/// Open oBot windows (event connections) → whether someone is using that window right now:
-/// it's in front, focused, and was touched in the last couple of minutes.
-static ACTIVE: Mutex<Option<HashMap<u64, bool>>> = Mutex::new(None);
-/// Notifications already sent (message id + kind), so an edited message doesn't notify again.
-static SENT: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
-/// Last "finished" notification per chat (unix ms): at most one every few seconds.
-static LAST_DONE: Mutex<Option<HashMap<String, i64>>> = Mutex::new(None);
-
-pub fn set_active(conn: u64, active: bool) {
-    ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(conn, active);
+/// Per-server push runtime state (open window presence, dedup ring, and per-chat throttle).
+/// Scoped per `AppState::data_dir` so parallel tests and multiple server instances never leak.
+#[derive(Default)]
+pub struct PushState {
+    active: Mutex<HashMap<u64, bool>>,
+    sent: Mutex<VecDeque<String>>,
+    last_done: Mutex<HashMap<String, i64>>,
 }
-pub fn closed(conn: u64) {
-    if let Some(m) = ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-        m.remove(&conn);
+
+impl PushState {
+    pub fn set_active(&self, conn: u64, active: bool) {
+        self.active.lock().unwrap_or_else(|e| e.into_inner()).insert(conn, active);
+    }
+    pub fn closed(&self, conn: u64) {
+        self.active.lock().unwrap_or_else(|e| e.into_inner()).remove(&conn);
+    }
+    pub fn someone_looking(&self) -> bool {
+        self.active.lock().unwrap_or_else(|e| e.into_inner()).values().any(|&a| a)
+    }
+    fn mark_sent(&self, key: String) -> bool {
+        let mut sent = self.sent.lock().unwrap_or_else(|e| e.into_inner());
+        if sent.contains(&key) {
+            return false;
+        }
+        sent.push_back(key);
+        if sent.len() > 500 {
+            sent.pop_front();
+        }
+        true
+    }
+    fn allow_done(&self, chat_id: &str) -> bool {
+        let mut last = self.last_done.lock().unwrap_or_else(|e| e.into_inner());
+        let now = now_ms();
+        if now - last.get(chat_id).copied().unwrap_or(0) < 5000 {
+            return false;
+        }
+        last.insert(chat_id.to_string(), now);
+        true
     }
 }
-fn someone_looking() -> bool {
-    ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|m| m.values().any(|&a| a))
+
+fn state_for(data_dir: &Path) -> Arc<PushState> {
+    static BY_DIR: LazyLock<Mutex<HashMap<PathBuf, Arc<PushState>>>> = LazyLock::new(Default::default);
+    let mut map = BY_DIR.lock().unwrap_or_else(|e| e.into_inner());
+    map.entry(data_dir.to_path_buf()).or_default().clone()
+}
+
+/// Fallback presence table for callers that don't yet pass `&AppState` (e.g. `api.rs`).
+static FALLBACK_ACTIVE: LazyLock<PushState> = LazyLock::new(PushState::default);
+
+pub fn set_active_for(st: &crate::state::AppState, conn: u64, active: bool) {
+    state_for(&st.data_dir).set_active(conn, active);
+}
+pub fn closed_for(st: &crate::state::AppState, conn: u64) {
+    state_for(&st.data_dir).closed(conn);
+}
+pub fn set_active(conn: u64, active: bool) {
+    FALLBACK_ACTIVE.set_active(conn, active);
+}
+pub fn closed(conn: u64) {
+    FALLBACK_ACTIVE.closed(conn);
+}
+fn someone_looking(ps: &PushState) -> bool {
+    ps.someone_looking() || FALLBACK_ACTIVE.someone_looking()
 }
 
 /// Is this message something to tell a phone about? The same cases as the desktop app's
@@ -274,32 +349,21 @@ pub fn on_message(st: &Shared, created: bool, m: &Message) {
     if now_ms() - m.created_at > 30 * 60_000 {
         return;
     }
-    {
-        let mut sent = SENT.lock().unwrap_or_else(|e| e.into_inner());
-        if sent.contains(&key) {
-            return;
-        }
-        sent.push_back(key);
-        if sent.len() > 500 {
-            sent.pop_front();
-        }
+    let ps = state_for(&st.data_dir);
+    if !ps.mark_sent(key) {
+        return;
     }
     let (st, m) = (st.clone(), m.clone());
     tokio::spawn(async move {
-        if st.config.read().await.push.subs.is_empty() || someone_looking() {
+        if st.config.read().await.push.subs.is_empty() || someone_looking(&ps) {
             return;
         }
         let Some(chat) = st.db.get_bot(&m.bot_id).ok().flatten() else { return };
         if chat.hidden || !chat.notifications {
             return;
         }
-        if !urgent {
-            let mut last = LAST_DONE.lock().unwrap_or_else(|e| e.into_inner());
-            let last = last.get_or_insert_with(HashMap::new);
-            if now_ms() - last.get(&chat.id).copied().unwrap_or(0) < 5000 {
-                return;
-            }
-            last.insert(chat.id.clone(), now_ms());
+        if !urgent && !ps.allow_done(&chat.id) {
+            return;
         }
         // In a group: "School Bot: …" under the group's name.
         let speaker = m.meta.get("speaker").and_then(Value::as_str).filter(|s| *s != chat.id);
@@ -358,5 +422,33 @@ mod tests {
         assert!(req.headers()["Authorization"].to_str().unwrap().starts_with("vapid t="));
         let plain = web_push_native::decrypt(req.body().clone(), &phone, &Auth::clone_from_slice(&auth)).unwrap();
         assert_eq!(plain, br#"{"title":"Food Bot"}"#);
+    }
+
+    #[tokio::test]
+    async fn subscribe_blocks_private_endpoints_and_vapid_key_is_race_free() {
+        let dir = std::env::temp_dir().join(format!("obot-push-test-{}", crate::util::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let st = crate::state::test_state(&dir);
+        let phone = p256::SecretKey::random(&mut aes_gcm::aead::OsRng);
+        let p256dh = B64.encode(phone.public_key().to_sec1_bytes());
+        let auth = B64.encode([7u8; 16]);
+
+        for bad in ["https://127.0.0.1/push", "https://localhost/push", "https://169.254.169.254/push", "https://10.0.0.1/push"] {
+            let sub = json!({"endpoint": bad, "keys": {"p256dh": p256dh, "auth": auth}});
+            assert!(subscribe(&st, None, &sub).await.is_err(), "{bad} must be blocked");
+        }
+
+        // Concurrent first-time VAPID key generation must agree on one key.
+        let mut set = tokio::task::JoinSet::new();
+        for _ in 0..8 {
+            let st = st.clone();
+            set.spawn(async move { public_key(&st).await.unwrap() });
+        }
+        let mut keys = Vec::new();
+        while let Some(res) = set.join_next().await {
+            keys.push(res.unwrap());
+        }
+        assert!(keys.iter().all(|k| k == &keys[0]), "concurrent VAPID init diverged");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
